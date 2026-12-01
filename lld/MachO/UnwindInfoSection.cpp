@@ -7,6 +7,8 @@
 //===----------------------------------------------------------------------===//
 
 #include "UnwindInfoSection.h"
+#include "llvm/ADT/MapVector.h"
+#include <atomic>
 #include "InputSection.h"
 #include "Layout.h"
 #include "OutputSection.h"
@@ -146,7 +148,6 @@ private:
   Symbol *canonicalizePersonality(Symbol *);
 
   uint64_t unwindInfoSize = 0;
-  SmallVector<decltype(symbols)::value_type, 0> symbolsVec;
   CompactUnwindLayout cuLayout;
   std::vector<std::pair<compact_unwind_encoding_t, size_t>> commonEncodings;
   EncodingMap commonEncodingIndexes;
@@ -182,26 +183,54 @@ UnwindInfoSection::UnwindInfoSection()
 // closest function with unwind info right before in the image. Thus, we add
 // function symbols for each unique address regardless of whether they have
 // associated unwind info.
-void UnwindInfoSection::addSymbol(const Defined *d) {
-  if (d->unwindEntry())
+void UnwindInfoSection::addSymbols(ArrayRef<ShardedSymbols> chunks) {
+  std::array<SmallVector<SymbolEntry, 0>, kNumShards> shardVecs;
+  std::atomic<bool> hasAnyUnwind{false};
+
+  parallelFor(0, kNumShards, [&](size_t s) {
+    size_t estSize = 0;
+    for (const ShardedSymbols &chunk : chunks)
+      estSize += chunk[s].size();
+    if (estSize == 0)
+      return;
+    MapVector<std::pair<const InputSection *, uint64_t>, const Defined *> map;
+    map.reserve(estSize);
+    bool localHasUnwind = false;
+    for (const ShardedSymbols &chunk : chunks) {
+      for (const Defined *d : chunk[s]) {
+        if (d->unwindEntry())
+          localHasUnwind = true;
+        auto p = map.insert({{d->isec(), d->value}, d});
+        if (!p.second && d->unwindEntry()) {
+          assert(p.first->second == d || !p.first->second->unwindEntry());
+          p.first->second = d;
+        }
+      }
+    }
+    if (localHasUnwind)
+      hasAnyUnwind.store(true, std::memory_order_relaxed);
+    shardVecs[s] = map.takeVector();
+  });
+
+  if (hasAnyUnwind.load(std::memory_order_relaxed))
     allEntriesAreOmitted = false;
-  // We don't yet know the final output address of this symbol, but we know that
-  // they are uniquely determined by a combination of the isec and value, so
-  // we use that as the key here.
-  auto p = symbols.insert({{d->isec(), d->value}, d});
-  // If we have multiple symbols at the same address, only one of them can have
-  // an associated unwind entry.
-  if (!p.second && d->unwindEntry()) {
-    assert(p.first->second == d || !p.first->second->unwindEntry());
-    p.first->second = d;
-  }
+
+  std::array<size_t, kNumShards + 1> offsets;
+  offsets[0] = symbolsVec.size();
+  for (size_t s = 0; s < kNumShards; ++s)
+    offsets[s + 1] = offsets[s] + shardVecs[s].size();
+  symbolsVec.resize(offsets[kNumShards]);
+  parallelFor(0, kNumShards, [&](size_t s) {
+    if (!shardVecs[s].empty())
+      std::copy(shardVecs[s].begin(), shardVecs[s].end(),
+                symbolsVec.begin() + offsets[s]);
+  });
 }
 
 void UnwindInfoSectionImpl::prepare() {
   // This iteration needs to be deterministic, since prepareRelocations may add
-  // entries to the GOT. Hence the use of a MapVector for
-  // UnwindInfoSection::symbols.
-  for (const Defined *d : make_second_range(symbols))
+  // entries to the GOT.
+  for (const Defined *d : make_second_range(symbolsVec))
     if (d->unwindEntry()) {
       if (d->unwindEntry()->getName() == section_names::compactUnwind) {
         prepareRelocations(d->unwindEntry());
@@ -465,7 +494,7 @@ static bool canFoldEncoding(compact_unwind_encoding_t encoding) {
 // Scan the __LD,__compact_unwind entries and compute the space needs of
 // __TEXT,__unwind_info and __TEXT,__eh_frame.
 void UnwindInfoSectionImpl::finalize() {
-  if (symbols.empty())
+  if (symbolsVec.empty())
     return;
 
   // At this point, the address space for __TEXT,__text has been
@@ -475,15 +504,11 @@ void UnwindInfoSectionImpl::finalize() {
   // we can fold adjacent CU entries with identical encoding+personality
   // and without any LSDA. Folding is necessary because it reduces the
   // number of CU entries by as much as 3 orders of magnitude!
-  cuEntries.resize(symbols.size());
-  // The "map" part of the symbols MapVector was only needed for deduplication
-  // in addSymbol(). Now that we are done adding, move the contents to a plain
-  // std::vector for indexed access.
-  symbolsVec = symbols.takeVector();
+  cuEntries.resize(symbolsVec.size());
   relocateCompactUnwind(cuEntries);
 
   // Sort the entries by address.
-  llvm::sort(cuEntries, [&](auto &a, auto &b) {
+  parallelSort(cuEntries, [&](const auto &a, const auto &b) {
     return a.functionAddress < b.functionAddress;
   });
 

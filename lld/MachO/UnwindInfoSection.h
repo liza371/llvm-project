@@ -11,24 +11,30 @@
 
 #include "ConcatOutputSection.h"
 #include "SyntheticSections.h"
-#include "llvm/ADT/MapVector.h"
+#include "llvm/ADT/SmallVector.h"
+#include <array>
 
 namespace lld::macho {
 
 class UnwindInfoSection : public SyntheticSection {
 public:
+  static constexpr size_t kNumShards = 64;
+  using SymbolEntry =
+      std::pair<std::pair<const InputSection *, uint64_t /*Defined::value*/>,
+                const Defined *>;
+  using ShardedSymbols = std::array<llvm::SmallVector<const Defined *, 0>,
+                                    kNumShards>;
+
   // If all functions are free of unwind info, we can omit the unwind info
   // section entirely.
   bool isNeeded() const override { return !allEntriesAreOmitted; }
-  void addSymbol(const Defined *);
+  void addSymbols(llvm::ArrayRef<ShardedSymbols> chunks);
   virtual void prepare() = 0;
 
 protected:
   UnwindInfoSection();
 
-  llvm::MapVector<std::pair<const InputSection *, uint64_t /*Defined::value*/>,
-                  const Defined *>
-      symbols;
+  llvm::SmallVector<SymbolEntry, 0> symbolsVec;
   bool allEntriesAreOmitted = true;
 };
 
