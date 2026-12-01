@@ -1366,6 +1366,7 @@ template <class LP> void ObjFile::parsePrepare() {
     parseSymbolsPrepare<LP>(sectionHeaders, nList, strtab,
                             subsectionsViaSymbols);
   }
+  parseDebugInfo();
 }
 
 // The half that inserts into the symbol table, and so has to run in file order.
@@ -1412,8 +1413,6 @@ template <class LP> void ObjFile::parseFinish() {
   for (size_t i = 0, n = sections.size(); i < n; ++i)
     if (!sections[i]->subsections.empty() && isUnwindSection(*sections[i]))
       parseRelocations(sectionHeaders, sectionHeaders[i], *sections[i]);
-
-  parseDebugInfo();
 
   Section *ehFrameSection = nullptr;
   Section *compactUnwindSection = nullptr;
@@ -1551,7 +1550,7 @@ void ObjFile::parseDebugInfo() {
 
   // We do not re-use the context from getDwarf() here as that function
   // constructs an expensive DWARFCache object.
-  auto *ctx = make<DWARFContext>(
+  auto *ctx = makeThreadLocal<DWARFContext>(
       std::move(dObj), "",
       [&](Error err) {
         warn(toString(this) + ": " + toString(std::move(err)));
