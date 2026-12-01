@@ -1489,59 +1489,101 @@ void SymtabSection::emitStabs() {
     stabs.emplace_back(std::move(astStab));
   }
 
-  // Cache the file ID for each symbol in an std::pair for faster sorting.
+  // Gather symbols needing STABS in parallel, preserving local-then-external
+  // input order.
   using SortingPair = std::pair<Defined *, int>;
-  std::vector<SortingPair> symbolsNeedingStabs;
-  for (const SymtabEntry &entry :
-       concat<SymtabEntry>(localSymbols, externalSymbols)) {
-    Symbol *sym = entry.sym;
-    assert(sym->isLive() &&
-           "dead symbols should not be in localSymbols, externalSymbols");
-    if (auto *defined = dyn_cast<Defined>(sym)) {
-      // Excluded symbols should have been filtered out in finalizeContents().
-      assert(defined->includeInSymtab);
-      if (defined->isAbsolute())
-        continue;
+  auto collectFrom = [&](ArrayRef<SymtabEntry> entries,
+                         std::vector<SmallVector<SortingPair, 0>> &chunks,
+                         size_t baseChunk, int &maxFileId) {
+    size_t n = entries.size();
+    size_t numChunks = chunks.size() / 2;
+    size_t chunkSize = (n + numChunks - 1) / numChunks;
+    if (!chunkSize)
+      return;
+    std::vector<int> chunkMax(numChunks, -1);
+    parallelFor(0, numChunks, [&](size_t ci) {
+      size_t start = ci * chunkSize;
+      size_t end = std::min(start + chunkSize, n);
+      auto &out = chunks[baseChunk + ci];
+      int localMax = -1;
+      for (size_t i = start; i < end; ++i) {
+        Symbol *sym = entries[i].sym;
+        assert(sym->isLive() &&
+               "dead symbols should not be in localSymbols, externalSymbols");
+        if (auto *defined = dyn_cast<Defined>(sym)) {
+          assert(defined->includeInSymtab);
+          if (defined->isAbsolute())
+            continue;
+          if (!config->keepICFStabs &&
+              defined->identicalCodeFoldingKind != Symbol::ICFFoldKind::None)
+            continue;
+          ObjFile *file = defined->getObjectFile();
+          if (!file || !file->compileUnit)
+            continue;
+          int fid = defined->originalIsec->getFile()->id;
+          if (fid > localMax)
+            localMax = fid;
+          out.emplace_back(defined, fid);
+        }
+      }
+      chunkMax[ci] = localMax;
+    });
+    for (int m : chunkMax)
+      if (m > maxFileId)
+        maxFileId = m;
+  };
 
-      // Constant-folded symbols go in the executable's symbol table, but don't
-      // get a stabs entry unless --keep-icf-stabs flag is specified.
-      if (!config->keepICFStabs &&
-          defined->identicalCodeFoldingKind != Symbol::ICFFoldKind::None)
-        continue;
+  size_t halfChunks = std::max<size_t>(1, parallel::getThreadCount() * 2);
+  std::vector<SmallVector<SortingPair, 0>> stabChunks(halfChunks * 2);
+  int maxFileId = -1;
+  collectFrom(localSymbols, stabChunks, 0, maxFileId);
+  collectFrom(externalSymbols, stabChunks, halfChunks, maxFileId);
 
-      ObjFile *file = defined->getObjectFile();
-      if (!file || !file->compileUnit)
-        continue;
+  if (maxFileId < 0)
+    return;
 
-      // We use the symbol's original InputSection to get the file id,
-      // even for ICF folded symbols, to ensure STABS entries point to the
-      // correct object file where the symbol was originally defined
-      symbolsNeedingStabs.emplace_back(defined,
-                                       defined->originalIsec->getFile()->id);
-    }
+  // O(N) stable counting sort by fileId.
+  size_t numFileIds = static_cast<size_t>(maxFileId) + 1;
+  std::vector<size_t> fileCounts(numFileIds, 0);
+  for (const auto &chunk : stabChunks)
+    for (const SortingPair &p : chunk)
+      ++fileCounts[p.second];
+
+  std::vector<size_t> fileOffsets(numFileIds + 1, 0);
+  for (size_t i = 0; i < numFileIds; ++i)
+    fileOffsets[i + 1] = fileOffsets[i] + fileCounts[i];
+
+  std::vector<SortingPair> symbolsNeedingStabs(fileOffsets[numFileIds]);
+  std::vector<size_t> writePos = fileOffsets;
+  for (const auto &chunk : stabChunks)
+    for (const SortingPair &p : chunk)
+      symbolsNeedingStabs[writePos[p.second]++] = p;
+  stabChunks.clear();
+
+  // Collect unique ObjFiles directly from contiguous fileId runs and compute
+  // their sourceFile() paths in parallel.
+  std::vector<std::pair<ObjFile *, std::string>> uniqueFiles;
+  for (size_t fid = 0; fid < numFileIds; ++fid) {
+    if (fileCounts[fid] == 0)
+      continue;
+    ObjFile *file = cast<ObjFile>(
+        symbolsNeedingStabs[fileOffsets[fid]].first->originalIsec->getFile());
+    uniqueFiles.emplace_back(file, "");
   }
+  parallelFor(0, uniqueFiles.size(), [&](size_t i) {
+    uniqueFiles[i].second = uniqueFiles[i].first->sourceFile();
+  });
 
-  llvm::stable_sort(symbolsNeedingStabs, llvm::less_second());
-
-  llvm::MapVector<ObjFile *, std::string> stabFiles;
-  for (const auto &[defined, fileId] : symbolsNeedingStabs) {
-    ObjFile *file = cast<ObjFile>(defined->originalIsec->getFile());
-    stabFiles[file] = "";
-  }
-  parallelForEach(stabFiles,
-                  [&](auto &it) { it.second = it.first->sourceFile(); });
+  stabs.reserve(stabs.size() + symbolsNeedingStabs.size() * 2 +
+                uniqueFiles.size() * 4);
 
   // Emit STABS symbols so that dsymutil and/or the debugger can map address
   // regions in the final binary to the source and object files from which they
   // originated.
+  size_t fileRunIdx = 0;
   InputFile *lastFile = nullptr;
   for (SortingPair &pair : symbolsNeedingStabs) {
     Defined *defined = pair.first;
-    // When emitting STABS entries for a symbol, always use the original
-    // InputSection of the defined symbol, not the section of the function body
-    // (which might be a different function entirely if ICF folded this
-    // function). This ensures STABS entries point back to the original object
-    // file.
     InputSection *isec = defined->originalIsec;
     ObjFile *file = cast<ObjFile>(isec->getFile());
 
@@ -1550,7 +1592,7 @@ void SymtabSection::emitStabs() {
         emitEndSourceStab();
       lastFile = file;
 
-      emitBeginSourceStab(stabFiles[file]);
+      emitBeginSourceStab(uniqueFiles[fileRunIdx++].second);
       emitObjectFileStab(file);
     }
 
