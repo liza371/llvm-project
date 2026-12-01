@@ -467,29 +467,40 @@ private:
   SmallVector<char, 128> contents;
 };
 
+struct SymtabEntry {
+  Symbol *sym;
+  size_t strx;
+};
+
 // Stores the strings referenced by the symbol table.
 class StringTableSection final : public LinkEditSection {
 public:
   StringTableSection();
   // Returns the start offset of the added string.
   uint32_t addString(StringRef);
+  // Bulk-adds strings for all entries and populates each entry's strx.
+  void addSymtabEntries(llvm::MutableArrayRef<SymtabEntry> entries);
   uint64_t getRawSize() const override { return size; }
   void writeTo(uint8_t *buf) const override;
 
   static constexpr size_t emptyStringIndex = 1;
 
 private:
+  static constexpr size_t kNumShards = 64;
+  static size_t shardFor(uint32_t hash) {
+    return ((hash * 2654435761u) >> 26) & (kNumShards - 1);
+  }
+  struct StringEntry {
+    StringRef str;
+    uint32_t off;
+  };
   // ld64 emits string tables which start with a space and a zero byte. We
   // match its behavior here since some tools depend on it.
   // Consequently, the empty string will be at index 1, not zero.
-  std::vector<StringRef> strings{" "};
-  llvm::DenseMap<llvm::CachedHashStringRef, uint32_t> stringMap;
+  std::vector<StringEntry> strings{{" ", 0}};
+  std::array<llvm::DenseMap<llvm::CachedHashStringRef, uint32_t>, kNumShards>
+      stringMaps;
   size_t size = 2;
-};
-
-struct SymtabEntry {
-  Symbol *sym;
-  size_t strx;
 };
 
 struct StabsEntry {

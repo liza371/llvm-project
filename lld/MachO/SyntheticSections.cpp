@@ -1845,22 +1845,133 @@ uint32_t StringTableSection::addString(StringRef str) {
   uint32_t strx = size;
   if (config->dedupSymbolStrings) {
     llvm::CachedHashStringRef hashedStr(str);
-    auto [it, inserted] = stringMap.try_emplace(hashedStr, strx);
+    auto &map = stringMaps[shardFor(hashedStr.hash())];
+    auto [it, inserted] = map.try_emplace(hashedStr, strx);
     if (!inserted)
       return it->second;
   }
 
-  strings.push_back(str);
+  strings.push_back({str, strx});
   size += str.size() + 1; // account for null terminator
   return strx;
 }
 
-void StringTableSection::writeTo(uint8_t *buf) const {
-  uint32_t off = 0;
-  for (StringRef str : strings) {
-    memcpy(buf + off, str.data(), str.size());
-    off += str.size() + 1; // account for null terminator
+void StringTableSection::addSymtabEntries(MutableArrayRef<SymtabEntry> entries) {
+  size_t n = entries.size();
+  if (n == 0)
+    return;
+
+  if (!config->dedupSymbolStrings) {
+    size_t baseIdx = strings.size();
+    strings.resize(baseIdx + n);
+    size_t off = size;
+    for (size_t i = 0; i < n; ++i) {
+      StringRef str = entries[i].sym->getName();
+      entries[i].strx = off;
+      strings[baseIdx + i] = {str, static_cast<uint32_t>(off)};
+      off += str.size() + 1;
+    }
+    size = off;
+    return;
   }
+
+  // Step 1 (parallel): hash all symbol names and partition by shard.
+  size_t numChunks = std::max<size_t>(1, parallel::getThreadCount() * 2);
+  size_t chunkSize = (n + numChunks - 1) / numChunks;
+  numChunks = (n + chunkSize - 1) / chunkSize;
+
+  struct HashedItem {
+    llvm::CachedHashStringRef str;
+    uint32_t entryIdx;
+  };
+  using ShardBuckets = std::array<SmallVector<HashedItem, 0>, kNumShards>;
+  std::vector<ShardBuckets> chunkBuckets(numChunks);
+
+  parallelFor(0, numChunks, [&](size_t ci) {
+    size_t start = ci * chunkSize;
+    size_t end = std::min(start + chunkSize, n);
+    auto &buckets = chunkBuckets[ci];
+    for (size_t i = start; i < end; ++i) {
+      llvm::CachedHashStringRef hashed(entries[i].sym->getName());
+      buckets[shardFor(hashed.hash())].push_back(
+          {hashed, static_cast<uint32_t>(i)});
+    }
+  });
+
+  // Step 2 (parallel per shard): deduplicate into each shard's DenseMap.
+  // Newly inserted strings temporarily store (localOffset | kNewBit) so we can
+  // distinguish them from pre-existing global offsets.
+  constexpr uint32_t kNewBit = 1u << 31;
+  std::array<SmallVector<StringEntry, 0>, kNumShards> shardNew;
+  std::array<SmallVector<std::pair<uint32_t, uint32_t>, 0>, kNumShards>
+      shardEntryOffs;
+  std::array<size_t, kNumShards> shardBytes{};
+
+  parallelFor(0, kNumShards, [&](size_t s) {
+    size_t est = 0;
+    for (const auto &b : chunkBuckets)
+      est += b[s].size();
+    if (est == 0)
+      return;
+    auto &map = stringMaps[s];
+    map.reserve(map.size() + est);
+    auto &newStrs = shardNew[s];
+    auto &eOffs = shardEntryOffs[s];
+    eOffs.reserve(est);
+    uint32_t localOff = 0;
+    for (const auto &b : chunkBuckets) {
+      for (const HashedItem &item : b[s]) {
+        auto [it, inserted] = map.try_emplace(item.str, localOff | kNewBit);
+        if (inserted) {
+          newStrs.push_back({item.str.val(), localOff});
+          localOff += item.str.size() + 1;
+        }
+        eOffs.emplace_back(item.entryIdx, it->second);
+      }
+    }
+    shardBytes[s] = localOff;
+  });
+
+  // Step 3 (serial prefix sum over 64 shards): compute final base offsets.
+  std::array<uint32_t, kNumShards> shardBaseOff{};
+  std::array<size_t, kNumShards> shardBaseIdx{};
+  size_t curOff = size;
+  size_t curIdx = strings.size();
+  for (size_t s = 0; s < kNumShards; ++s) {
+    shardBaseOff[s] = static_cast<uint32_t>(curOff);
+    shardBaseIdx[s] = curIdx;
+    curOff += shardBytes[s];
+    curIdx += shardNew[s].size();
+  }
+  size = curOff;
+  strings.resize(curIdx);
+
+  // Step 4 (parallel per shard): finalize offsets in stringMaps, strings, and
+  // entries.
+  parallelFor(0, kNumShards, [&](size_t s) {
+    uint32_t baseOff = shardBaseOff[s];
+    size_t baseIdx = shardBaseIdx[s];
+    auto &map = stringMaps[s];
+    for (size_t i = 0, e = shardNew[s].size(); i < e; ++i) {
+      StringEntry se = shardNew[s][i];
+      se.off += baseOff;
+      strings[baseIdx + i] = se;
+    }
+    for (auto &kv : map)
+      if (kv.second & kNewBit)
+        kv.second = (kv.second & ~kNewBit) + baseOff;
+    for (auto [idx, rawOff] : shardEntryOffs[s]) {
+      entries[idx].strx =
+          (rawOff & kNewBit) ? ((rawOff & ~kNewBit) + baseOff) : rawOff;
+    }
+  });
+}
+
+void StringTableSection::writeTo(uint8_t *buf) const {
+  parallelFor(0, strings.size(), [&](size_t i) {
+    const StringEntry &se = strings[i];
+    memcpy(buf + se.off, se.str.data(), se.str.size());
+  });
 }
 
 static_assert((CodeSignatureSection::blobHeadersSize % 8) == 0);
