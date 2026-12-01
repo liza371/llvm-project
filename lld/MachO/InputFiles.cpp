@@ -1315,11 +1315,6 @@ ObjFile::ObjFile(MemoryBufferRef mb, uint32_t modTime, StringRef archiveName,
   queueInput(*this);
 }
 
-static bool isUnwindSection(const Section &sec) {
-  return sec.name == section_names::compactUnwind ||
-         sec.name == section_names::ehFrame;
-}
-
 template <class LP> void ObjFile::parse() {
   parsePrepare<LP>();
   parseFinish<LP>();
@@ -1404,30 +1399,6 @@ template <class LP> void ObjFile::parseFinish() {
       warn(toString(this) + ": missing MH_SUBSECTIONS_VIA_SYMBOLS");
     parseSymbols<LP>(nList);
   }
-  // The relocations may refer to the symbols, so we parse them after we have
-  // parsed all the symbols.
-  //
-  // Parse sections that are consumed by registerCompactUnwind() and
-  // registerEhFrames() immediately. The rest can be deferred to be done in
-  // parallel.
-  for (size_t i = 0, n = sections.size(); i < n; ++i)
-    if (!sections[i]->subsections.empty() && isUnwindSection(*sections[i]))
-      parseRelocations(sectionHeaders, sectionHeaders[i], *sections[i]);
-
-  Section *ehFrameSection = nullptr;
-  Section *compactUnwindSection = nullptr;
-  for (Section *sec : sections) {
-    Section **s = StringSwitch<Section **>(sec->name)
-                      .Case(section_names::compactUnwind, &compactUnwindSection)
-                      .Case(section_names::ehFrame, &ehFrameSection)
-                      .Default(nullptr);
-    if (s)
-      *s = sec;
-  }
-  if (compactUnwindSection)
-    registerCompactUnwind(*compactUnwindSection);
-  if (ehFrameSection)
-    registerEhFrames(*ehFrameSection);
 }
 
 template <class LP> static bool objectDefinesObjCClass(MemoryBufferRef mb) {
@@ -1581,11 +1552,24 @@ template <class LP> void ObjFile::parseDeferredRelocationsImpl() {
   ArrayRef<SectionHeader> sectionHeaders{
       reinterpret_cast<const SectionHeader *>(c + 1), c->nsects};
 
-  // Mirroring section filter in parse() since we already parsed unwind
-  // sections.
   for (size_t i = 0, n = sections.size(); i < n; ++i)
-    if (!sections[i]->subsections.empty() && !isUnwindSection(*sections[i]))
+    if (!sections[i]->subsections.empty())
       parseRelocations(sectionHeaders, sectionHeaders[i], *sections[i]);
+
+  Section *ehFrameSection = nullptr;
+  Section *compactUnwindSection = nullptr;
+  for (Section *sec : sections) {
+    Section **s = StringSwitch<Section **>(sec->name)
+                      .Case(section_names::compactUnwind, &compactUnwindSection)
+                      .Case(section_names::ehFrame, &ehFrameSection)
+                      .Default(nullptr);
+    if (s)
+      *s = sec;
+  }
+  if (compactUnwindSection)
+    registerCompactUnwind(*compactUnwindSection);
+  if (ehFrameSection)
+    registerEhFrames(*ehFrameSection);
 }
 
 void ObjFile::parseDeferredRelocations() {
@@ -1700,8 +1684,10 @@ void ObjFile::registerCompactUnwind(Section &compactUnwindSection) {
           continue;
         }
 
-        d = make<Defined>(saver().save(Twine("Lcu.") + referentIsec->getName() +
-                                       "." + Twine::utohexstr(add)),
+        thread_local StringSaver tlsSaver(bAllocThreadLocal());
+        d = makeThreadLocal<Defined>(
+            tlsSaver.save(Twine("Lcu.") + referentIsec->getName() + "." +
+                          Twine::utohexstr(add)),
                           this, referentIsec, add,
                           /*size=*/0, /*isWeakDef=*/false,
                           /*isExternal=*/false, /*isPrivateExtern=*/false,
@@ -1914,7 +1900,7 @@ void ObjFile::registerEhFrames(Section &ehFrameSection) {
     // that all EH frames have an associated symbol so that we can generate
     // subtractor relocs that reference them.
     if (isec->symbols.size() == 0)
-      make<Defined>("EH_Frame", isec->getFile(), isec, /*value=*/0,
+      makeThreadLocal<Defined>("EH_Frame", isec->getFile(), isec, /*value=*/0,
                     isec->getSize(), /*isWeakDef=*/false, /*isExternal=*/false,
                     /*isPrivateExtern=*/false, /*includeInSymtab=*/false,
                     /*isReferencedDynamically=*/false,
