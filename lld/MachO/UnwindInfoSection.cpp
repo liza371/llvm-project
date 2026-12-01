@@ -228,25 +228,54 @@ void UnwindInfoSection::addSymbols(ArrayRef<ShardedSymbols> chunks) {
 }
 
 void UnwindInfoSectionImpl::prepare() {
-  // This iteration needs to be deterministic, since prepareRelocations may add
-  // entries to the GOT.
-  for (const Defined *d : make_second_range(symbolsVec))
-    if (d->unwindEntry()) {
-      if (d->unwindEntry()->getName() == section_names::compactUnwind) {
-        prepareRelocations(d->unwindEntry());
+  size_t n = symbolsVec.size();
+  size_t numChunks = std::max<size_t>(1, parallel::getThreadCount() * 2);
+  size_t chunkSize = (n + numChunks - 1) / numChunks;
+  numChunks = chunkSize ? (n + chunkSize - 1) / chunkSize : 0;
+
+  std::vector<SmallVector<ConcatInputSection *, 0>> cuWithPersonality(numChunks);
+  std::vector<SmallVector<const Defined *, 0>> fdeWithPersonality(numChunks);
+
+  parallelFor(0, numChunks, [&](size_t ci) {
+    size_t start = ci * chunkSize;
+    size_t end = std::min(start + chunkSize, n);
+    auto &cuOut = cuWithPersonality[ci];
+    auto &fdeOut = fdeWithPersonality[ci];
+    for (size_t i = start; i < end; ++i) {
+      const Defined *d = symbolsVec[i].second;
+      ConcatInputSection *isec = d->unwindEntry();
+      if (!isec)
+        continue;
+      if (isec->getName() == section_names::compactUnwind) {
+        bool hasPersonality = false;
+        for (Relocation &r : isec->relocs) {
+          assert(target->hasAttr(r.type, RelocAttrBits::UNSIGNED));
+          if (auto *refIsec = dyn_cast_if_present<InputSection *>(r.referent))
+            r.referent = refIsec->canonical();
+          if (r.offset == cuLayout.personalityOffset)
+            hasPersonality = true;
+        }
+        if (hasPersonality)
+          cuOut.push_back(isec);
       } else {
-        // We don't have to add entries to the GOT here because FDEs have
-        // explicit GOT relocations, so Writer::scanRelocations() will add those
-        // GOT entries. However, we still need to canonicalize the personality
-        // pointers (like prepareRelocations() does for CU entries) in order
-        // to avoid overflowing the 3-personality limit.
-        FDE &fde = cast<ObjFile>(d->getFile())->fdes[d->unwindEntry()];
-        fde.personality = canonicalizePersonality(fde.personality);
-        // If ICF folded the LSDA, point at the surviving copy.
+        FDE &fde = cast<ObjFile>(d->getFile())->fdes[isec];
         if (fde.lsda)
           fde.lsda = fde.lsda->canonical();
+        if (fde.personality)
+          fdeOut.push_back(d);
       }
     }
+  });
+
+  // Process personality GOT entries in deterministic order.
+  for (size_t ci = 0; ci < numChunks; ++ci) {
+    for (ConcatInputSection *isec : cuWithPersonality[ci])
+      prepareRelocations(isec);
+    for (const Defined *d : fdeWithPersonality[ci]) {
+      FDE &fde = cast<ObjFile>(d->getFile())->fdes[d->unwindEntry()];
+      fde.personality = canonicalizePersonality(fde.personality);
+    }
+  }
 }
 
 // arm64e's unwinder expects signed personality pointers.
