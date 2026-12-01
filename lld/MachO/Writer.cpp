@@ -1611,40 +1611,65 @@ void Writer::buildFixupChains() {
   TimeTraceScope timeScope("Build fixup chains");
 
   const uint64_t pageSize = target->getPageSize();
+  const uint32_t stride = ChainedFixupsSection::chainStride();
+  const size_t count = loc.size();
 
-  for (size_t i = 0, count = loc.size(); i < count;) {
-    const OutputSegment *oseg = loc[i].isec->parent->parent;
-    uint8_t *buf = buffer->getBufferStart() + oseg->fileOff;
-    uint64_t pageIdx = loc[i].offset / pageSize;
-    ++i;
-
-    while (i < count && loc[i].isec->parent->parent == oseg &&
-           (loc[i].offset / pageSize) == pageIdx) {
-      uint64_t offset = loc[i].offset - loc[i - 1].offset;
-      if (offset < target->wordSize) {
-        error(loc[i].isec->getSegName() + "," + loc[i].isec->getName() +
-              ", offset " +
-              Twine(loc[i].offset - loc[i].isec->parent->getSegmentOffset()) +
-              ": fixups overlap");
-        return;
-      }
-
-      // The "next" field is in the same location for bind and rebase entries.
-      uint8_t *prev = buf + loc[i - 1].offset;
-      if (config->arch() == AK_arm64e) {
-        auto *entry =
-            reinterpret_cast<dyld_chained_ptr_arm64e_auth_bind *>(prev);
-        entry->next = offset / ChainedFixupsSection::chainStride();
-      } else {
-        // These fixups may be only 4-byte aligned.
-        dyld_chained_ptr_64_bind entry;
-        memcpy(&entry, prev, sizeof(entry));
-        entry.next = offset / ChainedFixupsSection::chainStride();
-        memcpy(prev, &entry, sizeof(entry));
-      }
-      ++i;
-    }
+  // Partition loc into page-aligned ranges so each thread processes disjoint
+  // pages without races.
+  size_t numChunks = std::max<size_t>(1, parallel::getThreadCount() * 2);
+  std::vector<size_t> boundaries;
+  boundaries.push_back(0);
+  for (size_t c = 1; c < numChunks; ++c) {
+    size_t idx = c * count / numChunks;
+    if (idx <= boundaries.back())
+      continue;
+    const OutputSegment *seg = loc[idx].isec->parent->parent;
+    uint64_t pageIdx = loc[idx].offset / pageSize;
+    while (idx < count && loc[idx].isec->parent->parent == seg &&
+           (loc[idx].offset / pageSize) == pageIdx)
+      ++idx;
+    if (idx < count && idx > boundaries.back())
+      boundaries.push_back(idx);
   }
+  boundaries.push_back(count);
+
+  parallelFor(0, boundaries.size() - 1, [&](size_t ci) {
+    size_t start = boundaries[ci];
+    size_t end = boundaries[ci + 1];
+    for (size_t i = start; i < end;) {
+      const OutputSegment *oseg = loc[i].isec->parent->parent;
+      uint8_t *buf = buffer->getBufferStart() + oseg->fileOff;
+      uint64_t pageIdx = loc[i].offset / pageSize;
+      ++i;
+
+      while (i < end && loc[i].isec->parent->parent == oseg &&
+             (loc[i].offset / pageSize) == pageIdx) {
+        uint64_t offset = loc[i].offset - loc[i - 1].offset;
+        if (offset < target->wordSize) {
+          error(loc[i].isec->getSegName() + "," + loc[i].isec->getName() +
+                ", offset " +
+                Twine(loc[i].offset - loc[i].isec->parent->getSegmentOffset()) +
+                ": fixups overlap");
+          return;
+        }
+
+        // The "next" field is in the same location for bind and rebase entries.
+        uint8_t *prev = buf + loc[i - 1].offset;
+        if (config->arch() == AK_arm64e) {
+          auto *entry =
+              reinterpret_cast<dyld_chained_ptr_arm64e_auth_bind *>(prev);
+          entry->next = offset / stride;
+        } else {
+          // These fixups may be only 4-byte aligned.
+          dyld_chained_ptr_64_bind entry;
+          memcpy(&entry, prev, sizeof(entry));
+          entry.next = offset / stride;
+          memcpy(prev, &entry, sizeof(entry));
+        }
+        ++i;
+      }
+    }
+  });
 }
 
 void Writer::writeCodeSignature() {

@@ -3052,28 +3052,34 @@ void ChainedFixupsSection::finalizeContents() {
     importFormat = DYLD_CHAINED_IMPORT;
 
   const uint64_t pageSize = target->getPageSize();
-  for (Location &loc : locations) {
+  const uint32_t stride = chainStride();
+  parallelFor(0, locations.size(), [&](size_t i) {
+    Location &loc = locations[i];
     uint64_t offset =
         loc.isec->parent->getSegmentOffset() + loc.isec->getOffset(loc.offset);
-    auto report = [&](const Twine &problem) {
-      std::string msg =
-          (loc.isec->getLocation(loc.offset) + ": " + problem +
-           "; stop packing structs containing pointers" +
-           (canDisableChainedFixups() ? " or link with -no_fixup_chains" : ""))
-              .str();
-      std::string src = loc.isec->getSourceLocation(loc.offset);
-      if (!src.empty())
-        msg += "\n>>> defined at " + src;
-      error(msg);
-    };
-    if (offset % pageSize + target->wordSize > pageSize)
-      report("fixup straddles page boundary");
-    if (offset % chainStride() != 0)
-      report("fixup is not " + Twine(chainStride()) + "-byte aligned");
+    if (LLVM_UNLIKELY(offset % pageSize + target->wordSize > pageSize ||
+                      offset % stride != 0)) {
+      auto report = [&](const Twine &problem) {
+        std::string msg =
+            (loc.isec->getLocation(loc.offset) + ": " + problem +
+             "; stop packing structs containing pointers" +
+             (canDisableChainedFixups() ? " or link with -no_fixup_chains"
+                                        : ""))
+                .str();
+        std::string src = loc.isec->getSourceLocation(loc.offset);
+        if (!src.empty())
+          msg += "\n>>> defined at " + src;
+        error(msg);
+      };
+      if (offset % pageSize + target->wordSize > pageSize)
+        report("fixup straddles page boundary");
+      if (offset % stride != 0)
+        report("fixup is not " + Twine(stride) + "-byte aligned");
+    }
     loc.offset = offset;
-  }
+  });
 
-  llvm::sort(locations, [](const Location &a, const Location &b) {
+  parallelSort(locations, [](const Location &a, const Location &b) {
     const OutputSegment *segA = a.isec->parent->parent;
     const OutputSegment *segB = b.isec->parent->parent;
     if (segA == segB)
