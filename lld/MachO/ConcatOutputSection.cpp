@@ -257,8 +257,10 @@ void TextOutputSection::finalize() {
   }
 
   // Lay out __text in sliding batches, pre-finalizing sections as far ahead as
-  // forwardBranchRange - slop allows so forward targets are already finalized
-  // when a batch is scanned and only out-of-range calls need thunks.
+  // forwardBranchRange - slop allows. Because nearly all forward targets are
+  // already finalized when a batch is scanned, branch range checks can run in
+  // parallel with only genuinely out-of-range calls needing serial thunk
+  // creation at the current frontier.
   const uint64_t slop = std::max<uint64_t>(
       config->slopScale * target->thunkSize,
       std::min<uint64_t>(4ULL << 20, target->forwardBranchRange / 16));
@@ -266,8 +268,11 @@ void TextOutputSection::finalize() {
       std::max<uint64_t>(1, std::min<uint64_t>(32ULL << 20,
                                                target->forwardBranchRange / 4));
 
+  // Branches whose targets are not yet finalized, but an existing thunk is in
+  // range. Stored as moved per-chunk vectors to avoid serial copies; resolved
+  // in parallel once all inputs are finalized.
   using DeferredBranch = std::tuple<ConcatInputSection *, Relocation *, Defined *>;
-  SmallVector<DeferredBranch, 0> deferredBranches;
+  std::vector<SmallVector<DeferredBranch, 0>> deferredChunks;
 
   auto isTargetFinalized = [](const Relocation &r) -> bool {
     auto *sym = cast<Symbol *>(r.referent);
@@ -283,6 +288,8 @@ void TextOutputSection::finalize() {
   size_t d = 0;
   const size_t n = inputs.size();
   while (b < n) {
+    // Pre-finalize inputs ahead of `b` while leaving `slop` bytes of headroom
+    // so any thunks emitted at the frontier remain reachable from `inputs[b]`.
     while (d < n) {
       ConcatInputSection *isec = inputs[d];
       uint64_t nextEnd =
@@ -294,6 +301,8 @@ void TextOutputSection::finalize() {
       ++d;
     }
 
+    // If all inputs are finalized, scan the entire remaining tail in one pass
+    // so stub reachability estimation sees all remaining out-of-range targets.
     size_t c = d;
     if (d < n) {
       uint64_t batchLimit = inputs[b]->outSecOff + batchSize;
@@ -302,59 +311,145 @@ void TextOutputSection::finalize() {
         ++c;
     }
 
-    SmallVector<std::pair<ConcatInputSection *, Relocation *>, 0> needsThunk;
-    for (size_t i = b; i < c; ++i) {
-      ConcatInputSection *isec = inputs[i];
-      for (Relocation &r : isec->relocs) {
-        if (!target->hasAttr(r.type, RelocAttrBits::BRANCH))
-          continue;
-        if (isTargetKnownInRange(*isec, r))
-          continue;
-        if (auto *thunk = findThunkInRange(*isec, r)) {
-          if (d < n && !isTargetFinalized(r))
-            deferredBranches.emplace_back(isec, &r, thunk);
-          else if (d < n)
-            updateBranchTargetToThunk(r, thunk);
-          else
-            deferredBranches.emplace_back(isec, &r, thunk);
-          continue;
+    // Phase 1 (parallel): scan branch relocations in [b, c). Redirect calls
+    // that already have an in-range thunk and a finalized target immediately;
+    // collect only calls that still need a new thunk (plus deduplicated keys
+    // per chunk) or deferral.
+    constexpr size_t kChunkSize = 256;
+    size_t numIsecs = c - b;
+    size_t numChunks = (numIsecs + kChunkSize - 1) / kChunkSize;
+    struct ChunkResult {
+      SmallVector<std::pair<ConcatInputSection *, Relocation *>, 0> needsThunk;
+      SmallVector<std::pair<ConcatInputSection *, Relocation *>, 0>
+          uniqueCallers;
+      SmallVector<std::tuple<ConcatInputSection *, Relocation *, Defined *>, 0>
+          deferred;
+      size_t redirected = 0;
+    };
+    std::vector<ChunkResult> chunks(numChunks);
+
+    parallelFor(0, numChunks, [&](size_t chunkIdx) {
+      size_t start = b + chunkIdx * kChunkSize;
+      size_t end = std::min(start + kChunkSize, c);
+      ChunkResult &res = chunks[chunkIdx];
+      DenseSet<ThunkKey, ThunkMapKeyInfo> seenKeys;
+      for (size_t i = start; i < end; ++i) {
+        ConcatInputSection *isec = inputs[i];
+        for (Relocation &r : isec->relocs) {
+          if (!target->hasAttr(r.type, RelocAttrBits::BRANCH))
+            continue;
+          if (isTargetKnownInRange(*isec, r))
+            continue;
+          if (auto *thunk = findThunkInRange(*isec, r)) {
+            if (d < n && !isTargetFinalized(r)) {
+              res.deferred.emplace_back(isec, &r, thunk);
+            } else if (d < n) {
+              r.referent = thunk;
+              r.setAddend(0);
+              ++res.redirected;
+            } else {
+              // At d == n, wait for estimatedStubsEnd before redirecting stubs.
+              res.deferred.emplace_back(isec, &r, thunk);
+            }
+            continue;
+          }
+          res.needsThunk.emplace_back(isec, &r);
+          if (seenKeys.insert(ThunkKey(r)).second)
+            res.uniqueCallers.emplace_back(isec, &r);
         }
-        needsThunk.emplace_back(isec, &r);
       }
+    });
+
+    for (ChunkResult &res : chunks) {
+      thunkCallCount += res.redirected;
+      if (!res.deferred.empty())
+        deferredChunks.push_back(std::move(res.deferred));
     }
 
+    // Phase 2 (serial, only over unique out-of-range targets): create thunks.
     std::optional<uint64_t> estimatedStubsEnd;
     if (d == n) {
       DenseSet<ThunkKey, ThunkMapKeyInfo> branchTargets;
-      for (auto [callerIsec, r] : needsThunk)
-        if (!findThunkInRange(*callerIsec, *r))
-          branchTargets.insert(ThunkKey(*r));
+      for (const ChunkResult &res : chunks)
+        for (auto [callerIsec, r] : res.uniqueCallers)
+          if (!findThunkInRange(*callerIsec, *r))
+            branchTargets.insert(ThunkKey(*r));
       estimatedStubsEnd = estimateStubsEndVA(branchTargets.size());
 
-      for (auto [isec, r, thunk] : deferredBranches) {
-        if (isTargetKnownInRange(*isec, *r))
-          continue;
-        if (isTargetStubsAndInRange(*isec, *r, estimatedStubsEnd))
-          continue;
-        updateBranchTargetToThunk(*r, thunk);
-      }
-      deferredBranches.clear();
+      std::atomic<size_t> deferredRedirects{0};
+      parallelFor(0, deferredChunks.size(), [&](size_t ci) {
+        size_t localRedirects = 0;
+        for (auto [isec, r, thunk] : deferredChunks[ci]) {
+          if (isTargetKnownInRange(*isec, *r))
+            continue;
+          if (isTargetStubsAndInRange(*isec, *r, estimatedStubsEnd))
+            continue;
+          r->referent = thunk;
+          r->setAddend(0);
+          ++localRedirects;
+        }
+        if (localRedirects)
+          deferredRedirects.fetch_add(localRedirects,
+                                      std::memory_order_relaxed);
+      });
+      thunkCallCount += deferredRedirects.load(std::memory_order_relaxed);
+      deferredChunks.clear();
     }
 
-    for (auto [callerIsec, r] : needsThunk) {
-      if (isTargetKnownInRange(*callerIsec, *r))
-        continue;
-      if (d == n &&
-          isTargetStubsAndInRange(*callerIsec, *r, estimatedStubsEnd))
-        continue;
-      if (auto *thunk = findThunkInRange(*callerIsec, *r)) {
-        if (d < n && !isTargetFinalized(*r))
-          deferredBranches.emplace_back(callerIsec, r, thunk);
-        else
-          updateBranchTargetToThunk(*r, thunk);
-        continue;
+    SmallVector<DeferredBranch, 0> phase2Deferred;
+    bool createdAny = false;
+    for (const ChunkResult &res : chunks) {
+      for (auto [callerIsec, r] : res.uniqueCallers) {
+        if (isTargetKnownInRange(*callerIsec, *r))
+          continue;
+        if (d == n &&
+            isTargetStubsAndInRange(*callerIsec, *r, estimatedStubsEnd))
+          continue;
+        if (auto *thunk = findThunkInRange(*callerIsec, *r)) {
+          if (d < n && !isTargetFinalized(*r))
+            phase2Deferred.emplace_back(callerIsec, r, thunk);
+          else
+            updateBranchTargetToThunk(*r, thunk);
+          continue;
+        }
+        createThunk(*callerIsec, *r);
+        createdAny = true;
       }
-      createThunk(*callerIsec, *r);
+    }
+    if (!phase2Deferred.empty())
+      deferredChunks.push_back(std::move(phase2Deferred));
+
+    // Phase 3 (parallel): redirect all remaining call sites in [b, c) to the
+    // thunks created in Phase 2 (thunkMap is read-only here).
+    if (createdAny) {
+      std::atomic<size_t> batchRedirects{0};
+      parallelFor(0, numChunks, [&](size_t chunkIdx) {
+        size_t localRedirects = 0;
+        auto &chunkDef = chunks[chunkIdx].deferred;
+        chunkDef.clear();
+        for (auto [callerIsec, r] : chunks[chunkIdx].needsThunk) {
+          if (isTargetKnownInRange(*callerIsec, *r))
+            continue;
+          if (d == n &&
+              isTargetStubsAndInRange(*callerIsec, *r, estimatedStubsEnd))
+            continue;
+          Defined *thunk = findThunkInRange(*callerIsec, *r);
+          assert(thunk && "thunk should have been created in Phase 2");
+          if (d < n && !isTargetFinalized(*r)) {
+            chunkDef.emplace_back(callerIsec, r, thunk);
+          } else {
+            r->referent = thunk;
+            r->setAddend(0);
+            ++localRedirects;
+          }
+        }
+        if (localRedirects)
+          batchRedirects.fetch_add(localRedirects, std::memory_order_relaxed);
+      });
+      thunkCallCount += batchRedirects.load(std::memory_order_relaxed);
+      for (ChunkResult &res : chunks)
+        if (!res.deferred.empty())
+          deferredChunks.push_back(std::move(res.deferred));
     }
 
     b = c;
