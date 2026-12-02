@@ -1750,70 +1750,71 @@ template <class LP> uint64_t SymtabSectionImpl<LP>::getRawSize() const {
 }
 
 template <class LP> void SymtabSectionImpl<LP>::writeTo(uint8_t *buf) const {
-  auto *nList = reinterpret_cast<typename LP::nlist *>(buf);
+  auto *nListBase = reinterpret_cast<typename LP::nlist *>(buf);
   // Emit the stabs entries before the "real" symbols. We cannot emit them
   // after as that would render Symbol::symtabIndex inaccurate.
-  for (const StabsEntry &entry : stabs) {
+  parallelFor(0, stabs.size(), [&](size_t i) {
+    const StabsEntry &entry = stabs[i];
+    auto *nList = &nListBase[i];
     nList->n_strx = entry.strx;
     nList->n_type = entry.type;
     nList->n_sect = entry.sect;
     nList->n_desc = entry.desc;
     nList->n_value = entry.value;
-    ++nList;
-  }
+  });
 
-  for (const SymtabEntry &entry : concat<const SymtabEntry>(
-           localSymbols, externalSymbols, undefinedSymbols)) {
-    nList->n_strx = entry.strx;
-    // TODO populate n_desc with more flags
-    if (auto *defined = dyn_cast<Defined>(entry.sym)) {
-      uint8_t scope = 0;
-      if (defined->privateExtern) {
-        // Private external -- dylib scoped symbol.
-        // Promote to non-external at link time.
-        scope = N_PEXT;
-      } else if (defined->isExternal()) {
-        // Normal global symbol.
-        scope = N_EXT;
-      } else {
-        // TU-local symbol from localSymbols.
-        scope = 0;
-      }
+  auto writeEntries = [&](ArrayRef<SymtabEntry> entries, size_t baseIdx) {
+    parallelFor(0, entries.size(), [&](size_t i) {
+      const SymtabEntry &entry = entries[i];
+      auto *nList = &nListBase[baseIdx + i];
+      nList->n_strx = entry.strx;
+      if (auto *defined = dyn_cast<Defined>(entry.sym)) {
+        uint8_t scope = 0;
+        if (defined->privateExtern)
+          scope = N_PEXT;
+        else if (defined->isExternal())
+          scope = N_EXT;
 
-      if (defined->isAbsolute()) {
-        nList->n_type = scope | N_ABS;
-        nList->n_sect = NO_SECT;
-        nList->n_value = defined->value;
-      } else {
-        nList->n_type = scope | N_SECT;
-        nList->n_sect = defined->isec()->parent->index;
-        // For the N_SECT symbol type, n_value is the address of the symbol
-        nList->n_value = defined->getVA();
-      }
-      nList->n_desc |= defined->isExternalWeakDef() ? N_WEAK_DEF : 0;
-      nList->n_desc |=
-          defined->referencedDynamically ? REFERENCED_DYNAMICALLY : 0;
-      if (config->outputType == MH_OBJECT)
-        nList->n_desc |= defined->isCold() ? N_COLD_FUNC : 0;
-    } else if (auto *dysym = dyn_cast<DylibSymbol>(entry.sym)) {
-      uint16_t n_desc = nList->n_desc;
-      int16_t ordinal = ordinalForDylibSymbol(*dysym);
-      if (ordinal == BIND_SPECIAL_DYLIB_FLAT_LOOKUP)
-        SET_LIBRARY_ORDINAL(n_desc, DYNAMIC_LOOKUP_ORDINAL);
-      else if (ordinal == BIND_SPECIAL_DYLIB_MAIN_EXECUTABLE)
-        SET_LIBRARY_ORDINAL(n_desc, EXECUTABLE_ORDINAL);
-      else {
-        assert(ordinal > 0);
-        SET_LIBRARY_ORDINAL(n_desc, static_cast<uint8_t>(ordinal));
-      }
+        if (defined->isAbsolute()) {
+          nList->n_type = scope | N_ABS;
+          nList->n_sect = NO_SECT;
+          nList->n_value = defined->value;
+        } else {
+          nList->n_type = scope | N_SECT;
+          nList->n_sect = defined->isec()->parent->index;
+          nList->n_value = defined->getVA();
+        }
+        nList->n_desc |= defined->isExternalWeakDef() ? N_WEAK_DEF : 0;
+        nList->n_desc |=
+            defined->referencedDynamically ? REFERENCED_DYNAMICALLY : 0;
+        if (config->outputType == MH_OBJECT)
+          nList->n_desc |= defined->isCold() ? N_COLD_FUNC : 0;
+      } else if (auto *dysym = dyn_cast<DylibSymbol>(entry.sym)) {
+        uint16_t n_desc = nList->n_desc;
+        int16_t ordinal = ordinalForDylibSymbol(*dysym);
+        if (ordinal == BIND_SPECIAL_DYLIB_FLAT_LOOKUP)
+          SET_LIBRARY_ORDINAL(n_desc, DYNAMIC_LOOKUP_ORDINAL);
+        else if (ordinal == BIND_SPECIAL_DYLIB_MAIN_EXECUTABLE)
+          SET_LIBRARY_ORDINAL(n_desc, EXECUTABLE_ORDINAL);
+        else {
+          assert(ordinal > 0);
+          SET_LIBRARY_ORDINAL(n_desc, static_cast<uint8_t>(ordinal));
+        }
 
-      nList->n_type = N_EXT;
-      n_desc |= dysym->isWeakDef() ? N_WEAK_DEF : 0;
-      n_desc |= dysym->isWeakRef() ? N_WEAK_REF : 0;
-      nList->n_desc = n_desc;
-    }
-    ++nList;
-  }
+        nList->n_type = N_EXT;
+        n_desc |= dysym->isWeakDef() ? N_WEAK_DEF : 0;
+        n_desc |= dysym->isWeakRef() ? N_WEAK_REF : 0;
+        nList->n_desc = n_desc;
+      }
+    });
+  };
+
+  size_t base = stabs.size();
+  writeEntries(localSymbols, base);
+  base += localSymbols.size();
+  writeEntries(externalSymbols, base);
+  base += externalSymbols.size();
+  writeEntries(undefinedSymbols, base);
 }
 
 template <class LP>
