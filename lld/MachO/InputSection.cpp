@@ -228,14 +228,18 @@ void ConcatInputSection::writeTo(uint8_t *buf) {
 
   memcpy(buf, data.data(), data.size());
 
+  const uint64_t secVA = getVA();
+  const bool isTLV = isThreadLocalVariables(getFlags());
+  const bool authGot = usesAuthGot(this);
   for (size_t i = 0; i < relocs.size(); i++) {
     const Relocation &r = relocs[i];
     uint8_t *loc = buf + r.offset;
     uint64_t referentVA = 0;
 
+    const RelocAttrs &relocAttrs = target->getRelocAttrs(r.type);
     const bool needsFixup = config->emitChainedFixups &&
-                            target->hasAttr(r.type, RelocAttrBits::UNSIGNED);
-    if (target->hasAttr(r.type, RelocAttrBits::SUBTRAHEND)) {
+                            relocAttrs.hasAttr(RelocAttrBits::UNSIGNED);
+    if (relocAttrs.hasAttr(RelocAttrBits::SUBTRAHEND)) {
       const Symbol *fromSym = cast<Symbol *>(r.referent);
       const Relocation &minuend = relocs[++i];
       uint64_t minuendVA;
@@ -248,16 +252,16 @@ void ConcatInputSection::writeTo(uint8_t *buf) {
       }
       referentVA = minuendVA - fromSym->getVA();
     } else if (auto *referentSym = dyn_cast_if_present<Symbol *>(r.referent)) {
-      if (target->hasAttr(r.type, RelocAttrBits::LOAD) &&
-          !referentSym->isInGot())
+      if (relocAttrs.hasAttr(RelocAttrBits::LOAD) && !referentSym->isInGot())
         target->relaxGotLoad(loc, r.type);
       // For dtrace symbols, do not handle them as normal undefined symbols
-      if (referentSym->getName().starts_with("___dtrace_")) {
+      if (LLVM_UNLIKELY(isa<Undefined>(referentSym)) &&
+          referentSym->getName().starts_with("___dtrace_")) {
         // Change dtrace call site to pre-defined instructions
         target->handleDtraceReloc(referentSym, r, loc);
         continue;
       }
-      if (target->hasAttr(r.type, RelocAttrBits::GOT) && usesAuthGot(this))
+      if (relocAttrs.hasAttr(RelocAttrBits::GOT) && authGot)
         referentVA = in.authGot->getVA(referentSym) + r.getAddend();
       else
         referentVA = resolveSymbolOffsetVA(referentSym, r.type, r.getAddend());
@@ -266,8 +270,8 @@ void ConcatInputSection::writeTo(uint8_t *buf) {
       // relative to the start of the thread-local data memory area, which
       // is initialized via copying all the TLV data sections (which are all
       // contiguous). Authenticated pointers are pointers, not offsets.
-      if (isThreadLocalVariables(getFlags()) && isa<Defined>(referentSym) &&
-          !target->hasAttr(r.type, RelocAttrBits::AUTH)) {
+      if (isTLV && isa<Defined>(referentSym) &&
+          !relocAttrs.hasAttr(RelocAttrBits::AUTH)) {
         referentVA -= firstTLVDataSection->addr;
       } else if (needsFixup) {
         const AuthInfo *auth = r.getAuthInfo();
@@ -287,12 +291,12 @@ void ConcatInputSection::writeTo(uint8_t *buf) {
       }
     }
     // Only a chained fixup can encode an authenticated pointer.
-    if (target->hasAttr(r.type, RelocAttrBits::AUTH)) {
+    if (LLVM_UNLIKELY(relocAttrs.hasAttr(RelocAttrBits::AUTH))) {
       error(getLocation(r.offset) +
             ": authenticated pointer requires chained fixups");
       continue;
     }
-    target->relocateOne(loc, r, referentVA, getVA() + r.offset);
+    target->relocateOne(loc, r, referentVA, secVA + r.offset);
   }
 }
 
