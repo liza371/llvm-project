@@ -1529,6 +1529,15 @@ static void createFiles(const InputArgList &args) {
 
   readDeferredFiles(deferredFiles);
 
+  {
+    std::vector<MemoryBufferRef> tapiBuffers;
+    for (const DeferredFile &f : deferredFiles)
+      if (identify_magic(f.buffer.getBuffer()) == file_magic::tapi_file)
+        tapiBuffers.push_back(f.buffer);
+    if (!tapiBuffers.empty())
+      prefetchTapiFiles(tapiBuffers);
+  }
+
 #if LLVM_ENABLE_THREADS
   if (config->readWorkers)
     multiThreadedPageIn(deferredFiles);

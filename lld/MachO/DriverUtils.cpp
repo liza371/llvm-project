@@ -21,6 +21,7 @@
 #include "llvm/Option/Option.h"
 #include "llvm/Support/CommandLine.h"
 #include "llvm/Support/FileSystem.h"
+#include "llvm/Support/Parallel.h"
 #include "llvm/Support/Path.h"
 #include "llvm/TextAPI/InterfaceFile.h"
 #include "llvm/TextAPI/TextAPIReader.h"
@@ -222,6 +223,32 @@ std::optional<StringRef> macho::resolveDylibPath(StringRef dylibPath) {
 // It's not uncommon to have multiple attempts to load a single dylib,
 // especially if it's a commonly re-exported core library.
 static DenseMap<CachedHashStringRef, DylibFile *> loadedDylibs;
+static DenseMap<CachedHashStringRef, std::unique_ptr<InterfaceFile>>
+    cachedTapiFiles;
+
+void macho::prefetchTapiFiles(ArrayRef<MemoryBufferRef> buffers) {
+  std::vector<std::pair<CachedHashStringRef, MemoryBufferRef>> uniqueBufs;
+  uniqueBufs.reserve(buffers.size());
+  DenseSet<CachedHashStringRef> seen;
+  for (MemoryBufferRef mb : buffers) {
+    CachedHashStringRef key(mb.getBufferIdentifier());
+    if (!cachedTapiFiles.contains(key) && seen.insert(key).second)
+      uniqueBufs.push_back({key, mb});
+  }
+  if (uniqueBufs.size() < 2)
+    return;
+  std::vector<std::unique_ptr<InterfaceFile>> parsed(uniqueBufs.size());
+  parallelFor(0, uniqueBufs.size(), [&](size_t i) {
+    if (Expected<std::unique_ptr<InterfaceFile>> res =
+            TextAPIReader::get(uniqueBufs[i].second))
+      parsed[i] = std::move(*res);
+    else
+      consumeError(res.takeError());
+  });
+  for (size_t i = 0, e = uniqueBufs.size(); i < e; ++i)
+    if (parsed[i])
+      cachedTapiFiles[uniqueBufs[i].first] = std::move(parsed[i]);
+}
 
 static StringRef realPathIfDifferent(StringRef path) {
   SmallString<128> realPathBuf;
@@ -264,14 +291,21 @@ DylibFile *macho::loadDylib(MemoryBufferRef mbref, DylibFile *umbrella,
   DylibFile *newFile;
   file_magic magic = identify_magic(mbref.getBuffer());
   if (magic == file_magic::tapi_file) {
-    Expected<std::unique_ptr<InterfaceFile>> result = TextAPIReader::get(mbref);
-    if (!result) {
-      error("could not load TAPI file at " + mbref.getBufferIdentifier() +
-            ": " + toString(result.takeError()));
-      return nullptr;
+    std::unique_ptr<InterfaceFile> iface;
+    if (auto it = cachedTapiFiles.find(path); it != cachedTapiFiles.end()) {
+      iface = std::move(it->second);
+      cachedTapiFiles.erase(it);
+    } else {
+      Expected<std::unique_ptr<InterfaceFile>> result =
+          TextAPIReader::get(mbref);
+      if (!result) {
+        error("could not load TAPI file at " + mbref.getBufferIdentifier() +
+              ": " + toString(result.takeError()));
+        return nullptr;
+      }
+      iface = std::move(*result);
     }
-    file =
-        make<DylibFile>(**result, umbrella, isBundleLoader, explicitlyLinked);
+    file = make<DylibFile>(*iface, umbrella, isBundleLoader, explicitlyLinked);
 
     // parseReexports() can recursively call loadDylib(). That's fine since
     // we wrote the DylibFile we just loaded to the loadDylib cache via the
@@ -280,7 +314,7 @@ DylibFile *macho::loadDylib(MemoryBufferRef mbref, DylibFile *umbrella,
     // the pointer it refers to before continuing.
     newFile = file;
     if (newFile->exportingFile)
-      newFile->parseReexports(**result);
+      newFile->parseReexports(*iface);
   } else {
     assert(magic == file_magic::macho_dynamically_linked_shared_lib ||
            magic == file_magic::macho_dynamically_linked_shared_lib_stub ||
@@ -321,7 +355,10 @@ DylibFile *macho::loadDylib(MemoryBufferRef mbref, DylibFile *umbrella,
   return newFile;
 }
 
-void macho::resetLoadedDylibs() { loadedDylibs.clear(); }
+void macho::resetLoadedDylibs() {
+  loadedDylibs.clear();
+  cachedTapiFiles.clear();
+}
 
 std::optional<StringRef>
 macho::findPathCombination(const Twine &name,
