@@ -610,7 +610,19 @@ public:
   uint64_t getStringOffset(StringRef str) const;
 
 private:
+  static constexpr size_t kNumShards = 64;
+  static size_t shardFor(uint32_t hash) {
+    return ((hash * 2654435761u) >> 26) & (kNumShards - 1);
+  }
+  struct UniqueString {
+    StringRef str;
+    uint64_t outSecOff;
+  };
   llvm::DenseMap<llvm::CachedHashStringRef, uint64_t> stringOffsetMap;
+  std::array<llvm::DenseMap<llvm::CachedHashStringRef, uint64_t>, kNumShards>
+      shardOffsetMaps;
+  std::vector<UniqueString> uniqueStrings;
+  bool useShardedMaps = false;
   size_t size = 0;
 };
 

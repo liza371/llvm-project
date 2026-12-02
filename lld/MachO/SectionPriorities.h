@@ -58,6 +58,8 @@ public:
   /// pieces are ordered by the orderfile. \p computeHash must be set when
   /// \p deduplicateLiterals is false because then the string piece hash is not
   /// set.
+  bool hasCStringPriorities() const { return !cStringPriorities.empty(); }
+
   void forEachStringPiece(
       ArrayRef<CStringInputSection *> inputs,
       std::function<void(CStringInputSection &, StringPiece &, size_t)> f,

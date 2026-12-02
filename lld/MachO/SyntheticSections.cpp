@@ -2043,6 +2043,118 @@ void CStringSection::finalizeContents() {
 }
 
 void DeduplicatedCStringSection::finalizeContents() {
+  if (!config->tailMergeStrings && !priorityBuilder.hasCStringPriorities() &&
+      inputs.size() >= 64) {
+    useShardedMaps = true;
+    size_t n = inputs.size();
+    size_t numChunks = std::max<size_t>(1, parallel::getThreadCount() * 2);
+    size_t chunkSize = (n + numChunks - 1) / numChunks;
+    numChunks = (n + chunkSize - 1) / chunkSize;
+
+    struct PieceRef {
+      CStringInputSection *isec;
+      uint32_t pieceIdx;
+      uint32_t hash;
+      Align align;
+    };
+    using ShardBuckets = std::array<SmallVector<PieceRef, 0>, kNumShards>;
+    std::vector<ShardBuckets> chunkBuckets(numChunks);
+
+    parallelFor(0, numChunks, [&](size_t ci) {
+      size_t start = ci * chunkSize;
+      size_t end = std::min(start + chunkSize, n);
+      auto &buckets = chunkBuckets[ci];
+      for (size_t i = start; i < end; ++i) {
+        CStringInputSection *isec = inputs[i];
+        isec->isFinal = true;
+        for (size_t pi = 0, pe = isec->pieces.size(); pi < pe; ++pi) {
+          StringPiece &piece = isec->pieces[pi];
+          if (!piece.live)
+            continue;
+          Align a = getStringPieceAlignment(*isec, piece);
+          buckets[shardFor(piece.hash)].push_back(
+              {isec, static_cast<uint32_t>(pi), piece.hash, a});
+        }
+      }
+    });
+
+    std::array<SmallVector<UniqueString, 0>, kNumShards> shardUniques;
+    std::array<size_t, kNumShards> shardSizes{};
+    std::array<Align, kNumShards> shardMaxAlign;
+    shardMaxAlign.fill(Align(1));
+
+    parallelFor(0, kNumShards, [&](size_t s) {
+      size_t est = 0;
+      for (const auto &b : chunkBuckets)
+        est += b[s].size();
+      if (est == 0)
+        return;
+      DenseMap<CachedHashStringRef, Align> alignMap;
+      alignMap.reserve(est);
+      for (const auto &b : chunkBuckets) {
+        for (const PieceRef &pr : b[s]) {
+          auto str = pr.isec->getCachedHashStringRef(pr.pieceIdx);
+          auto [it, inserted] = alignMap.try_emplace(str, pr.align);
+          if (!inserted && it->second < pr.align)
+            it->second = pr.align;
+          if (pr.align > shardMaxAlign[s])
+            shardMaxAlign[s] = pr.align;
+        }
+      }
+      auto &offMap = shardOffsetMaps[s];
+      offMap.reserve(alignMap.size());
+      auto &uniques = shardUniques[s];
+      uniques.reserve(alignMap.size());
+      size_t localSize = 0;
+      for (const auto &b : chunkBuckets) {
+        for (const PieceRef &pr : b[s]) {
+          auto str = pr.isec->getCachedHashStringRef(pr.pieceIdx);
+          auto [it, inserted] = offMap.try_emplace(str, 0);
+          if (inserted) {
+            uint64_t off = alignTo(localSize, alignMap.at(str));
+            it->second = off;
+            localSize = off + str.size() + 1;
+            uniques.push_back({str.val(), off});
+          }
+          pr.isec->pieces[pr.pieceIdx].outSecOff = it->second;
+        }
+      }
+      shardSizes[s] = localSize;
+    });
+
+    std::array<uint64_t, kNumShards> shardBaseOff{};
+    std::array<size_t, kNumShards> shardBaseIdx{};
+    size_t curOff = 0;
+    size_t curIdx = 0;
+    for (size_t s = 0; s < kNumShards; ++s) {
+      curOff = alignTo(curOff, shardMaxAlign[s]);
+      shardBaseOff[s] = curOff;
+      shardBaseIdx[s] = curIdx;
+      curOff += shardSizes[s];
+      curIdx += shardUniques[s].size();
+    }
+    size = curOff;
+    uniqueStrings.resize(curIdx);
+
+    parallelFor(0, kNumShards, [&](size_t s) {
+      uint64_t baseOff = shardBaseOff[s];
+      size_t baseIdx = shardBaseIdx[s];
+      for (size_t i = 0, e = shardUniques[s].size(); i < e; ++i) {
+        UniqueString us = shardUniques[s][i];
+        us.outSecOff += baseOff;
+        uniqueStrings[baseIdx + i] = us;
+      }
+      if (baseOff != 0) {
+        for (auto &kv : shardOffsetMaps[s])
+          kv.second += baseOff;
+        for (const auto &b : chunkBuckets)
+          for (const PieceRef &pr : b[s])
+            pr.isec->pieces[pr.pieceIdx].outSecOff += baseOff;
+      }
+    });
+    return;
+  }
+
   // Find the largest alignment required for each string.
   DenseMap<CachedHashStringRef, Align> strToAlignment;
   // Used for tail merging only
@@ -2134,6 +2246,14 @@ void DeduplicatedCStringSection::finalizeContents() {
 }
 
 void DeduplicatedCStringSection::writeTo(uint8_t *buf) const {
+  if (useShardedMaps) {
+    parallelFor(0, uniqueStrings.size(), [&](size_t i) {
+      const UniqueString &us = uniqueStrings[i];
+      if (!us.str.empty())
+        memcpy(buf + us.outSecOff, us.str.data(), us.str.size());
+    });
+    return;
+  }
   for (const auto &[s, outSecOff] : stringOffsetMap)
     if (s.size())
       memcpy(buf + outSecOff, s.data(), s.size());
@@ -2142,6 +2262,8 @@ void DeduplicatedCStringSection::writeTo(uint8_t *buf) const {
 uint64_t DeduplicatedCStringSection::getStringOffset(StringRef str) const {
   // StringPiece uses 31 bits to store the hashes, so we replicate that
   uint32_t hash = xxh3_64bits(str) & 0x7fffffff;
+  if (useShardedMaps)
+    return shardOffsetMaps[shardFor(hash)].at(CachedHashStringRef(str, hash));
   return stringOffsetMap.at(CachedHashStringRef(str, hash));
 }
 
