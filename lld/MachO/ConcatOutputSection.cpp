@@ -15,7 +15,7 @@
 #include "lld/Common/CommonLinkerContext.h"
 #include "llvm/BinaryFormat/MachO.h"
 #include "llvm/Support/Parallel.h"
-#include <deque>
+#include <atomic>
 
 using namespace llvm;
 using namespace llvm::MachO;
@@ -117,7 +117,9 @@ bool TextOutputSection::isTargetKnownInRange(const ConcatInputSection &isec,
                        : 0;
   uint64_t highVA = callVA + target->forwardBranchRange;
   auto *funcSym = cast<Symbol *>(r.referent);
-  uint64_t funcVA = resolveSymbolOffsetVA(funcSym, r.type, r.getAddend());
+  int64_t addend = r.getAddend();
+  uint64_t funcVA =
+      (addend != 0 ? funcSym->getVA() : funcSym->resolveBranchVA()) + addend;
   // Check if the referent is reachable with a simple call instruction.
   return lowVA <= funcVA && funcVA <= highVA;
 }
@@ -254,99 +256,108 @@ void TextOutputSection::finalize() {
     return;
   }
 
-  // Branches whose target sections are out of range or have not yet been
-  // finalized. We may need to emit thunks for them.
-  std::deque<std::pair<ConcatInputSection *, Relocation *>> branchesToProcess;
-  // Branches whose targets have not yet be finalized, but a thunk for that
-  // target exists. We defer processing these branches because it's possible we
-  // can still direct call to their targets after they have all been finalized.
-  SmallVector<std::tuple<ConcatInputSection *, Relocation *, Defined *>>
-      deferredBranchRedirects;
+  // Lay out __text in sliding batches, pre-finalizing sections as far ahead as
+  // forwardBranchRange - slop allows so forward targets are already finalized
+  // when a batch is scanned and only out-of-range calls need thunks.
+  const uint64_t slop = std::max<uint64_t>(
+      config->slopScale * target->thunkSize,
+      std::min<uint64_t>(4ULL << 20, target->forwardBranchRange / 16));
+  const uint64_t batchSize =
+      std::max<uint64_t>(1, std::min<uint64_t>(32ULL << 20,
+                                               target->forwardBranchRange / 4));
 
-  const uint64_t slop = config->slopScale * target->thunkSize;
-  for (auto *isec : inputs) {
-    while (!branchesToProcess.empty()) {
-      auto [callerIsec, r] = branchesToProcess.front();
-      assert(callerIsec->isFinal);
-      if (isTargetKnownInRange(*callerIsec, *r)) {
-        branchesToProcess.pop_front();
-        continue;
-      }
-      if (auto *thunk = findThunkInRange(*callerIsec, *r)) {
-        deferredBranchRedirects.emplace_back(callerIsec, r, thunk);
-        branchesToProcess.pop_front();
-        continue;
-      }
-      uint64_t highVA =
-          callerIsec->getVA() + r->offset + target->forwardBranchRange;
+  using DeferredBranch = std::tuple<ConcatInputSection *, Relocation *, Defined *>;
+  SmallVector<DeferredBranch, 0> deferredBranches;
+
+  auto isTargetFinalized = [](const Relocation &r) -> bool {
+    auto *sym = cast<Symbol *>(r.referent);
+    if (sym->isInStubs() || (in.objcStubs && in.objcStubs->isNeeded() &&
+                             ObjCStubsSection::isObjCStubSymbol(sym)))
+      return false;
+    if (auto *d = dyn_cast<Defined>(sym))
+      return d->isAbsolute() || d->isec()->isFinal;
+    return true;
+  };
+
+  size_t b = 0;
+  size_t d = 0;
+  const size_t n = inputs.size();
+  while (b < n) {
+    while (d < n) {
+      ConcatInputSection *isec = inputs[d];
       uint64_t nextEnd =
           alignToPowerOf2(addr + size, isec->align) + isec->getSize();
-      // If we were to emit this section, would we have enough space for more
-      // thunks? If we do, then we can delay processing this thunk so we may
-      // finalize more potential target sections. Otherwise we must emit thunks
-      // until we have enough space.
-      if (nextEnd + slop <= highVA)
+      if (d > b &&
+          nextEnd + slop > inputs[b]->getVA() + target->forwardBranchRange)
         break;
-
-      createThunk(*callerIsec, *r);
-      branchesToProcess.pop_front();
+      finalizeOne(isec);
+      ++d;
     }
-    finalizeOne(isec);
 
-    bool hasCallsite = llvm::any_of(isec->relocs, [](Relocation &r) {
-      return target->hasAttr(r.type, RelocAttrBits::BRANCH);
-    });
-    if (!hasCallsite)
-      continue;
+    size_t c = d;
+    if (d < n) {
+      uint64_t batchLimit = inputs[b]->outSecOff + batchSize;
+      c = b + 1;
+      while (c < d && inputs[c]->outSecOff < batchLimit)
+        ++c;
+    }
 
-    // Process relocs by ascending address, i.e., ascending offset within isec.
-    // parseRelocations() ensures they are in ascending order.
-    assert(is_sorted(isec->relocs, [](Relocation &a, Relocation &b) {
-      return a.offset < b.offset;
-    }));
-    for (Relocation &r : isec->relocs) {
-      if (!target->hasAttr(r.type, RelocAttrBits::BRANCH))
+    SmallVector<std::pair<ConcatInputSection *, Relocation *>, 0> needsThunk;
+    for (size_t i = b; i < c; ++i) {
+      ConcatInputSection *isec = inputs[i];
+      for (Relocation &r : isec->relocs) {
+        if (!target->hasAttr(r.type, RelocAttrBits::BRANCH))
+          continue;
+        if (isTargetKnownInRange(*isec, r))
+          continue;
+        if (auto *thunk = findThunkInRange(*isec, r)) {
+          if (d < n && !isTargetFinalized(r))
+            deferredBranches.emplace_back(isec, &r, thunk);
+          else if (d < n)
+            updateBranchTargetToThunk(r, thunk);
+          else
+            deferredBranches.emplace_back(isec, &r, thunk);
+          continue;
+        }
+        needsThunk.emplace_back(isec, &r);
+      }
+    }
+
+    std::optional<uint64_t> estimatedStubsEnd;
+    if (d == n) {
+      DenseSet<ThunkKey, ThunkMapKeyInfo> branchTargets;
+      for (auto [callerIsec, r] : needsThunk)
+        if (!findThunkInRange(*callerIsec, *r))
+          branchTargets.insert(ThunkKey(*r));
+      estimatedStubsEnd = estimateStubsEndVA(branchTargets.size());
+
+      for (auto [isec, r, thunk] : deferredBranches) {
+        if (isTargetKnownInRange(*isec, *r))
+          continue;
+        if (isTargetStubsAndInRange(*isec, *r, estimatedStubsEnd))
+          continue;
+        updateBranchTargetToThunk(*r, thunk);
+      }
+      deferredBranches.clear();
+    }
+
+    for (auto [callerIsec, r] : needsThunk) {
+      if (isTargetKnownInRange(*callerIsec, *r))
         continue;
-      if (isTargetKnownInRange(*isec, r))
+      if (d == n &&
+          isTargetStubsAndInRange(*callerIsec, *r, estimatedStubsEnd))
         continue;
-      if (auto *thunk = findThunkInRange(*isec, r)) {
-        deferredBranchRedirects.emplace_back(isec, &r, thunk);
+      if (auto *thunk = findThunkInRange(*callerIsec, *r)) {
+        if (d < n && !isTargetFinalized(*r))
+          deferredBranches.emplace_back(callerIsec, r, thunk);
+        else
+          updateBranchTargetToThunk(*r, thunk);
         continue;
       }
-      branchesToProcess.emplace_back(isec, &r);
+      createThunk(*callerIsec, *r);
     }
-  }
 
-  llvm::erase_if(branchesToProcess, [&](auto &pair) {
-    auto [callerIsec, r] = pair;
-    return isTargetKnownInRange(*callerIsec, *r);
-  });
-  // Count distinct unresolved branch targets that still lack an in-range thunk.
-  // We use this as an upper bound on the number of thunks we may still create
-  // when estimating where __stubs / __objc_stubs could end up.
-  DenseSet<ThunkKey, ThunkMapKeyInfo> branchTargets;
-  for (auto [callerIsec, r] : branchesToProcess) {
-    if (!findThunkInRange(*callerIsec, *r))
-      branchTargets.insert(ThunkKey(*r));
-  }
-
-  auto estimatedStubsEnd = estimateStubsEndVA(branchTargets.size());
-  for (auto [isec, r, thunk] : deferredBranchRedirects) {
-    if (isTargetKnownInRange(*isec, *r))
-      continue;
-    if (isTargetStubsAndInRange(*isec, *r, estimatedStubsEnd))
-      continue;
-    updateBranchTargetToThunk(*r, thunk);
-  }
-
-  for (auto [isec, r] : branchesToProcess) {
-    if (isTargetStubsAndInRange(*isec, *r, estimatedStubsEnd))
-      continue;
-    if (auto *thunk = findThunkInRange(*isec, *r)) {
-      updateBranchTargetToThunk(*r, thunk);
-      continue;
-    }
-    createThunk(*isec, *r);
+    b = c;
   }
 
   if (!thunks.empty())
