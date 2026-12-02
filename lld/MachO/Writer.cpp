@@ -28,6 +28,7 @@
 #include "llvm/BinaryFormat/MachO.h"
 #include "llvm/Config/llvm-config.h"
 #include "llvm/Support/Parallel.h"
+#include <thread>
 #include "llvm/Support/Path.h"
 #include "llvm/Support/TimeProfiler.h"
 #include "llvm/Support/thread.h"
@@ -1496,20 +1497,36 @@ void Writer::finalizeAddresses() {
 
 void Writer::finalizeLinkEditSegment() {
   TimeTraceScope timeScope("Finalize __LINKEDIT segment");
-  // Fill __LINKEDIT contents.
-  std::array<LinkEditSection *, 10> linkEditSections{
-      in.rebase,         in.binding,
-      in.weakBinding,    in.lazyBinding,
-      in.exports,        in.chainedFixups,
-      symtabSection,     indirectSymtabSection,
+  // Run sections that use internal parallelism (SymtabSection,
+  // ChainedFixupsSection) on the main thread so their parallelFor/parallelSort
+  // calls are not serialized by being nested inside parallelForEach. Overlap
+  // the remaining LinkEdit sections on a dedicated thread.
+  std::array<LinkEditSection *, 8> otherLinkEditSections{
+      in.rebase,         in.binding,       in.weakBinding,
+      in.lazyBinding,    in.exports,       indirectSymtabSection,
       dataInCodeSection, functionStartsSection,
   };
 
-  parallelForEach(linkEditSections.begin(), linkEditSections.end(),
-                  [](LinkEditSection *osec) {
-                    if (osec)
-                      osec->finalizeContents();
-                  });
+#if LLVM_ENABLE_THREADS
+  std::thread otherThread([&]() {
+    for (LinkEditSection *osec : otherLinkEditSections)
+      if (osec)
+        osec->finalizeContents();
+  });
+#else
+  for (LinkEditSection *osec : otherLinkEditSections)
+    if (osec)
+      osec->finalizeContents();
+#endif
+
+  if (symtabSection)
+    symtabSection->finalizeContents();
+  if (in.chainedFixups)
+    in.chainedFixups->finalizeContents();
+
+#if LLVM_ENABLE_THREADS
+  otherThread.join();
+#endif
 
   // Now that __LINKEDIT is filled out, do a proper calculation of its
   // addresses and offsets.
@@ -1554,13 +1571,28 @@ void Writer::writeSections() {
   TimeTraceScope timeScope("Write output sections");
 
   uint8_t *buf = buffer->getBufferStart();
-  std::vector<const OutputSection *> osecs;
-  for (const OutputSegment *seg : outputSegments)
-    append_range(osecs, seg->getSections());
+  std::vector<const OutputSection *> serialOsecs;
+  std::vector<const OutputSection *> parallelOsecs;
+  for (const OutputSegment *seg : outputSegments) {
+    for (const OutputSection *osec : seg->getSections()) {
+      if (isa<ConcatOutputSection>(osec) || isa<CStringSection>(osec) ||
+          osec == symtabSection ||
+          osec == stringTableSection)
+        parallelOsecs.push_back(osec);
+      else
+        serialOsecs.push_back(osec);
+    }
+  }
 
-  parallelForEach(osecs.begin(), osecs.end(), [&](const OutputSection *osec) {
+  // Run sections with internal parallelFor/parallelForEach on the main thread
+  // so their inner parallelism is not serialized by an outer parallelForEach.
+  for (const OutputSection *osec : parallelOsecs)
     osec->writeTo(buf + osec->fileOff);
-  });
+
+  parallelForEach(serialOsecs.begin(), serialOsecs.end(),
+                  [&](const OutputSection *osec) {
+                    osec->writeTo(buf + osec->fileOff);
+                  });
 }
 
 void Writer::applyOptimizationHints() {
