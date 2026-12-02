@@ -405,12 +405,22 @@ static void multiThreadedPageIn(const DeferredFiles &deferred) {
 }
 #endif
 
+struct PreparsedArchive {
+  std::unique_ptr<object::Archive> archive;
+  bool hasMembers = false;
+  bool scannedObjC = false;
+  std::vector<object::Archive::Symbol> objcSymbols;
+  std::vector<PreparsedArchiveMember> members;
+  std::string childrenError;
+};
+
 static InputFile *processFile(std::optional<MemoryBufferRef> buffer,
                               DeferredFiles *archiveContents, StringRef path,
                               LoadType loadType, bool isLazy = false,
                               bool isExplicit = true,
                               bool isBundleLoader = false,
-                              bool isForceHidden = false) {
+                              bool isForceHidden = false,
+                              PreparsedArchive *preparsedArchive = nullptr) {
   if (!buffer)
     return nullptr;
   MemoryBufferRef mbref = *buffer;
@@ -431,8 +441,11 @@ static InputFile *processFile(std::optional<MemoryBufferRef> buffer,
     ArchiveFile *file;
     if (entry == loadedArchives.end()) {
       // No cached archive, we need to create a new one
-      std::unique_ptr<object::Archive> archive = CHECK(
-          object::Archive::create(mbref), path + ": failed to parse archive");
+      std::unique_ptr<object::Archive> archive =
+          preparsedArchive && preparsedArchive->archive
+              ? std::move(preparsedArchive->archive)
+              : CHECK(object::Archive::create(mbref),
+                      path + ": failed to parse archive");
 
       file = make<ArchiveFile>(std::move(archive), isForceHidden);
 
@@ -480,44 +493,71 @@ static InputFile *processFile(std::optional<MemoryBufferRef> buffer,
                 ": Archive::children failed: " + toString(std::move(e)));
       }
     } else if (isCommandLineLoad && config->forceLoadObjC) {
-      if (file->getArchive().hasSymbolTable()) {
-        for (const object::Archive::Symbol &sym : file->getArchive().symbols())
-          if (sym.getName().starts_with(objc::symbol_names::klass))
-            file->fetch(sym);
-      }
-
-      // TODO: no need to look for ObjC sections for a given archive member if
-      // we already found that it contains an ObjC symbol.
-      if (readFile(path)) {
-        Error e = Error::success();
-        for (const object::Archive::Child &c : file->getArchive().children(e)) {
-          Expected<MemoryBufferRef> mb = c.getMemoryBufferRef();
-          if (!mb) {
-            // We used to create broken repro tarballs that only included those
-            // object files from thin archives that ended up being used.
+      if (preparsedArchive && preparsedArchive->scannedObjC) {
+        for (const object::Archive::Symbol &sym : preparsedArchive->objcSymbols)
+          file->fetch(sym);
+        for (const PreparsedArchiveMember &m : preparsedArchive->members) {
+          if (!m.valid) {
             if (config->warnThinArchiveMissingMembers)
-              warn(toString(file) + ": -ObjC failed to open archive member: " +
-                   toString(mb.takeError()));
-            else
-              llvm::consumeError(mb.takeError());
+              warn(toString(file) +
+                   ": -ObjC failed to open archive member: " + m.errMsg);
             continue;
           }
-
           if (config->readWorkers && archiveContents)
-            archiveContents->push_back({path, isLazy, *mb});
-          if (!hasObjCSection(*mb))
+            archiveContents->push_back({path, isLazy, m.mb});
+          if (!m.hasObjC)
             continue;
-          if (Error e = file->fetch(c, "-ObjC"))
+          if (Error e = file->fetch(m.offset, m.mb, m.modTime, "-ObjC"))
             error(toString(file) + ": -ObjC failed to load archive member: " +
                   toString(std::move(e)));
         }
-        if (e)
+        if (!preparsedArchive->childrenError.empty())
           error(toString(file) +
-                ": Archive::children failed: " + toString(std::move(e)));
+                ": Archive::children failed: " + preparsedArchive->childrenError);
+      } else {
+        if (file->getArchive().hasSymbolTable()) {
+          for (const object::Archive::Symbol &sym : file->getArchive().symbols())
+            if (sym.getName().starts_with(objc::symbol_names::klass))
+              file->fetch(sym);
+        }
+
+        // TODO: no need to look for ObjC sections for a given archive member if
+        // we already found that it contains an ObjC symbol.
+        if (readFile(path)) {
+          Error e = Error::success();
+          for (const object::Archive::Child &c :
+               file->getArchive().children(e)) {
+            Expected<MemoryBufferRef> mb = c.getMemoryBufferRef();
+            if (!mb) {
+              // We used to create broken repro tarballs that only included those
+              // object files from thin archives that ended up being used.
+              if (config->warnThinArchiveMissingMembers)
+                warn(toString(file) +
+                     ": -ObjC failed to open archive member: " +
+                     toString(mb.takeError()));
+              else
+                llvm::consumeError(mb.takeError());
+              continue;
+            }
+
+            if (config->readWorkers && archiveContents)
+              archiveContents->push_back({path, isLazy, *mb});
+            if (!hasObjCSection(*mb))
+              continue;
+            if (Error e = file->fetch(c, "-ObjC"))
+              error(toString(file) + ": -ObjC failed to load archive member: " +
+                    toString(std::move(e)));
+          }
+          if (e)
+            error(toString(file) +
+                  ": Archive::children failed: " + toString(std::move(e)));
+        }
       }
     }
-    if (!archiveContents || archiveContents->empty())
-      file->addLazyMembers();
+    file->addLazyMembers(
+        preparsedArchive && preparsedArchive->hasMembers
+            ? ArrayRef<PreparsedArchiveMember>(preparsedArchive->members)
+            : ArrayRef<PreparsedArchiveMember>{});
     loadedArchives[path] = ArchiveFileInfo{file, isCommandLineLoad};
     newFile = file;
     break;
@@ -1529,34 +1569,105 @@ static void createFiles(const InputArgList &args) {
 
   readDeferredFiles(deferredFiles);
 
-  {
-    std::vector<MemoryBufferRef> tapiBuffers;
-    for (const DeferredFile &f : deferredFiles)
-      if (identify_magic(f.buffer.getBuffer()) == file_magic::tapi_file)
-        tapiBuffers.push_back(f.buffer);
-    if (!tapiBuffers.empty())
-      prefetchTapiFiles(tapiBuffers);
-  }
-
 #if LLVM_ENABLE_THREADS
   if (config->readWorkers)
     multiThreadedPageIn(deferredFiles);
 #endif
 
+  std::vector<std::optional<PreparsedArchive>> preparsedArchives(
+      deferredFiles.size());
+  {
+    TimeTraceScope timeScope("Preparse archives");
+    std::vector<size_t> archiveIndices;
+    std::vector<MemoryBufferRef> tapiBuffers;
+    DenseSet<StringRef> seenArchivePaths;
+    for (size_t i = 0, e = deferredFiles.size(); i < e; ++i) {
+      const DeferredFile &f = deferredFiles[i];
+      if (loadedObjectFrameworks.contains(f.path) ||
+          loadedArchives.contains(f.path))
+        continue;
+      file_magic magic = identify_magic(f.buffer.getBuffer());
+      if (magic == file_magic::archive &&
+          seenArchivePaths.insert(f.path).second)
+        archiveIndices.push_back(i);
+      else if (magic == file_magic::tapi_file)
+        tapiBuffers.push_back(f.buffer);
+    }
+    if (!tapiBuffers.empty())
+      prefetchTapiFiles(tapiBuffers);
+    parallelFor(0, archiveIndices.size(), [&](size_t k) {
+      size_t idx = archiveIndices[k];
+      const DeferredFile &f = deferredFiles[idx];
+      Expected<std::unique_ptr<object::Archive>> archOrErr =
+          object::Archive::create(f.buffer);
+      if (!archOrErr) {
+        consumeError(archOrErr.takeError());
+        return;
+      }
+      PreparsedArchive pre;
+      pre.archive = std::move(*archOrErr);
+      if (!pre.archive->isThin() && !pre.archive->isEmpty()) {
+        bool isCommandLineLoad = f.loadType != LoadType::LCLinkerOption;
+        bool isForceLoad = (isCommandLineLoad && config->allLoad) ||
+                           f.loadType == LoadType::CommandLineForce;
+        bool scanObjC =
+            !isForceLoad && isCommandLineLoad && config->forceLoadObjC;
+        DenseSet<uint64_t> objcSymbolOffsets;
+        if (scanObjC && pre.archive->hasSymbolTable()) {
+          for (const object::Archive::Symbol &sym : pre.archive->symbols()) {
+            if (sym.getName().starts_with(objc::symbol_names::klass)) {
+              pre.objcSymbols.push_back(sym);
+              if (Expected<object::Archive::Child> m = sym.getMember())
+                objcSymbolOffsets.insert(m->getChildOffset());
+              else
+                consumeError(m.takeError());
+            }
+          }
+        }
+        Error e = Error::success();
+        for (const object::Archive::Child &c : pre.archive->children(e)) {
+          PreparsedArchiveMember m;
+          m.offset = c.getChildOffset();
+          Expected<MemoryBufferRef> mb = c.getMemoryBufferRef();
+          if (!mb) {
+            m.errMsg = toString(mb.takeError());
+            pre.members.push_back(std::move(m));
+            continue;
+          }
+          m.mb = *mb;
+          if (Expected<sys::TimePoint<std::chrono::seconds>> mt =
+                  c.getLastModified()) {
+            m.modTime = toTimeT(*mt);
+            m.valid = true;
+          } else {
+            m.errMsg = toString(mt.takeError());
+          }
+          if (scanObjC && m.valid && !objcSymbolOffsets.contains(m.offset))
+            m.hasObjC = hasObjCSection(m.mb);
+          pre.members.push_back(std::move(m));
+        }
+        if (e)
+          pre.childrenError = toString(std::move(e));
+        pre.hasMembers = true;
+        pre.scannedObjC = scanObjC;
+      }
+      preparsedArchives[idx] = std::move(pre);
+    });
+  }
+
   DeferredFiles archiveContents;
-  for (auto &file : deferredFiles) {
+  for (size_t i = 0, e = deferredFiles.size(); i < e; ++i) {
+    auto &file = deferredFiles[i];
     if (loadedObjectFrameworks.contains(file.path))
       continue;
 
     auto inputFile = processFile(
         file.buffer, config->readWorkers ? &archiveContents : nullptr,
         file.path, file.loadType, file.isLazy, file.isExplicit,
-        /*isBundleLoader=*/false, file.isHidden);
+        /*isBundleLoader=*/false, file.isHidden,
+        preparsedArchives[i] ? &*preparsedArchives[i] : nullptr);
     applyDylibMetadata(inputFile, file.isNeeded, file.isWeak, file.isReexport);
     checkAndCacheFramework(inputFile, file.path);
-
-    if (ArchiveFile *archive = dyn_cast<ArchiveFile>(inputFile))
-      archive->addLazyMembers();
   }
 
 #if LLVM_ENABLE_THREADS
