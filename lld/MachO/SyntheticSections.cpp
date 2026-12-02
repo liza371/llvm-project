@@ -1592,74 +1592,117 @@ void SymtabSection::emitStabs() {
 }
 
 void SymtabSection::finalizeContents() {
-  auto addSymbol = [&](std::vector<SymtabEntry> &symbols, Symbol *sym) {
-    uint32_t strx = stringTableSection.addString(sym->getName());
-    symbols.push_back({sym, strx});
+  auto shouldIncludeLocal = [](Symbol *sym) -> bool {
+    switch (config->localSymbolsPresence) {
+    case SymtabPresence::All:
+      return true;
+    case SymtabPresence::None:
+      return false;
+    case SymtabPresence::SelectivelyIncluded:
+      return config->localSymbolPatterns.match(sym->getName());
+    case SymtabPresence::SelectivelyExcluded:
+      return !config->localSymbolPatterns.match(sym->getName());
+    }
+    llvm_unreachable("unhandled SymtabPresence");
   };
 
-  std::function<void(Symbol *)> localSymbolsHandler;
-  switch (config->localSymbolsPresence) {
-  case SymtabPresence::All:
-    localSymbolsHandler = [&](Symbol *sym) { addSymbol(localSymbols, sym); };
-    break;
-  case SymtabPresence::None:
-    localSymbolsHandler = [&](Symbol *) { /* Do nothing*/ };
-    break;
-  case SymtabPresence::SelectivelyIncluded:
-    localSymbolsHandler = [&](Symbol *sym) {
-      if (config->localSymbolPatterns.match(sym->getName()))
-        addSymbol(localSymbols, sym);
-    };
-    break;
-  case SymtabPresence::SelectivelyExcluded:
-    localSymbolsHandler = [&](Symbol *sym) {
-      if (!config->localSymbolPatterns.match(sym->getName()))
-        addSymbol(localSymbols, sym);
-    };
-    break;
-  }
-
   // Local symbols aren't in the SymbolTable, so we walk the list of object
-  // files to gather them.
-  // But if `-x` is set, then we don't need to. localSymbolsHandler() will do
-  // the right thing regardless, but this check is a perf optimization because
-  // iterating through all the input files and their symbols is expensive.
+  // files in parallel to gather them.
   if (config->localSymbolsPresence != SymtabPresence::None) {
-    for (const InputFile *file : inputFiles) {
-      if (auto *objFile = dyn_cast<ObjFile>(file)) {
-        for (Symbol *sym : objFile->symbols) {
-          if (auto *defined = dyn_cast_or_null<Defined>(sym)) {
-            if (defined->isExternal() || !defined->isLive() ||
-                !defined->includeInSymtab)
-              continue;
-            localSymbolsHandler(sym);
+    size_t numFiles = inputFiles.size();
+    size_t numChunks = std::max<size_t>(1, parallel::getThreadCount() * 2);
+    size_t chunkSize = (numFiles + numChunks - 1) / numChunks;
+    numChunks = chunkSize ? (numFiles + chunkSize - 1) / chunkSize : 0;
+
+    std::vector<SmallVector<SymtabEntry, 0>> fileLocals(numChunks);
+    parallelFor(0, numChunks, [&](size_t ci) {
+      size_t start = ci * chunkSize;
+      size_t end = std::min(start + chunkSize, numFiles);
+      auto &out = fileLocals[ci];
+      for (size_t fi = start; fi < end; ++fi) {
+        if (auto *objFile = dyn_cast<ObjFile>(inputFiles[fi])) {
+          for (Symbol *sym : objFile->symbols) {
+            if (auto *defined = dyn_cast_or_null<Defined>(sym)) {
+              if (defined->isExternal() || !defined->isLive() ||
+                  !defined->includeInSymtab)
+                continue;
+              if (shouldIncludeLocal(sym))
+                out.push_back({sym, 0});
+            }
           }
         }
       }
-    }
+    });
+
+    std::vector<size_t> offsets(numChunks + 1, 0);
+    for (size_t ci = 0; ci < numChunks; ++ci)
+      offsets[ci + 1] = offsets[ci] + fileLocals[ci].size();
+    localSymbols.resize(offsets.back());
+    parallelFor(0, numChunks, [&](size_t ci) {
+      if (!fileLocals[ci].empty())
+        std::copy(fileLocals[ci].begin(), fileLocals[ci].end(),
+                  localSymbols.begin() + offsets[ci]);
+    });
   }
 
   // __dyld_private is a local symbol too. It's linker-created and doesn't
   // exist in any object file.
-  if (in.stubHelper && in.stubHelper->dyldPrivate)
-    localSymbolsHandler(in.stubHelper->dyldPrivate);
+  if (in.stubHelper && in.stubHelper->dyldPrivate &&
+      shouldIncludeLocal(in.stubHelper->dyldPrivate))
+    localSymbols.push_back({in.stubHelper->dyldPrivate, 0});
 
-  for (Symbol *sym : symtab->getSymbols()) {
-    if (!sym->isLive())
-      continue;
-    if (auto *defined = dyn_cast<Defined>(sym)) {
-      if (!defined->includeInSymtab)
+  ArrayRef<Symbol *> globalSyms = symtab->getSymbols();
+  size_t numSymChunks = std::max<size_t>(1, parallel::getThreadCount() * 2);
+  size_t symChunkSize = (globalSyms.size() + numSymChunks - 1) / numSymChunks;
+  numSymChunks = symChunkSize
+                     ? (globalSyms.size() + symChunkSize - 1) / symChunkSize
+                     : 0;
+
+  std::vector<SmallVector<SymtabEntry, 0>> gLocals(numSymChunks);
+  std::vector<SmallVector<SymtabEntry, 0>> gExternals(numSymChunks);
+  std::vector<SmallVector<SymtabEntry, 0>> gUndefineds(numSymChunks);
+  parallelFor(0, numSymChunks, [&](size_t ci) {
+    size_t start = ci * symChunkSize;
+    size_t end = std::min(start + symChunkSize, globalSyms.size());
+    auto &loc = gLocals[ci];
+    auto &ext = gExternals[ci];
+    auto &undef = gUndefineds[ci];
+    for (size_t i = start; i < end; ++i) {
+      Symbol *sym = globalSyms[i];
+      if (!sym->isLive())
         continue;
-      assert(defined->isExternal());
-      if (defined->privateExtern)
-        localSymbolsHandler(defined);
-      else
-        addSymbol(externalSymbols, defined);
-    } else if (auto *dysym = dyn_cast<DylibSymbol>(sym)) {
-      if (dysym->isReferenced())
-        addSymbol(undefinedSymbols, sym);
+      if (auto *defined = dyn_cast<Defined>(sym)) {
+        if (!defined->includeInSymtab)
+          continue;
+        assert(defined->isExternal());
+        if (defined->privateExtern) {
+          if (shouldIncludeLocal(defined))
+            loc.push_back({defined, 0});
+        } else {
+          ext.push_back({defined, 0});
+        }
+      } else if (auto *dysym = dyn_cast<DylibSymbol>(sym)) {
+        if (dysym->isReferenced())
+          undef.push_back({sym, 0});
+      }
     }
-  }
+  });
+
+  auto appendChunks = [](std::vector<SymtabEntry> &dst,
+                         ArrayRef<SmallVector<SymtabEntry, 0>> chunks) {
+    std::vector<size_t> offs(chunks.size() + 1, 0);
+    offs[0] = dst.size();
+    for (size_t i = 0; i < chunks.size(); ++i)
+      offs[i + 1] = offs[i] + chunks[i].size();
+    dst.resize(offs.back());
+    parallelFor(0, chunks.size(), [&](size_t i) {
+      if (!chunks[i].empty())
+        std::copy(chunks[i].begin(), chunks[i].end(), dst.begin() + offs[i]);
+    });
+  };
+  appendChunks(localSymbols, gLocals);
+  appendChunks(externalSymbols, gExternals);
+  appendChunks(undefinedSymbols, gUndefineds);
 
   // Branch-range extension thunks are linker-created local symbols too.
   for (const OutputSegment *seg : outputSegments)
@@ -1667,15 +1710,25 @@ void SymtabSection::finalizeContents() {
       if (auto *textOsec = dyn_cast<TextOutputSection>(osec))
         for (const ConcatInputSection *thunk : textOsec->getThunks())
           for (Defined *sym : thunk->symbols)
-            if (sym->includeInSymtab)
-              localSymbolsHandler(sym);
+            if (sym->includeInSymtab && shouldIncludeLocal(sym))
+              localSymbols.push_back({sym, 0});
+
+  stringTableSection.addSymtabEntries(localSymbols);
+  stringTableSection.addSymtabEntries(externalSymbols);
+  stringTableSection.addSymtabEntries(undefinedSymbols);
 
   emitStabs();
-  uint32_t symtabIndex = stabs.size();
-  for (const SymtabEntry &entry :
-       concat<SymtabEntry>(localSymbols, externalSymbols, undefinedSymbols)) {
-    entry.sym->symtabIndex = symtabIndex++;
-  }
+  uint32_t base = stabs.size();
+  parallelFor(0, localSymbols.size(),
+              [&](size_t i) { localSymbols[i].sym->symtabIndex = base + i; });
+  base += localSymbols.size();
+  parallelFor(0, externalSymbols.size(), [&](size_t i) {
+    externalSymbols[i].sym->symtabIndex = base + i;
+  });
+  base += externalSymbols.size();
+  parallelFor(0, undefinedSymbols.size(), [&](size_t i) {
+    undefinedSymbols[i].sym->symtabIndex = base + i;
+  });
 }
 
 uint32_t SymtabSection::getNumSymbols() const {
