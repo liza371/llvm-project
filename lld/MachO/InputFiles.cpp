@@ -2771,7 +2771,12 @@ ArchiveFile::ArchiveFile(std::unique_ptr<object::Archive> &&f, bool forceHidden)
     : InputFile(ArchiveKind, f->getMemoryBufferRef()), file(std::move(f)),
       forceHidden(forceHidden) {}
 
-void ArchiveFile::addLazyMembers() {
+static Expected<InputFile *>
+loadArchiveMember(MemoryBufferRef mb, uint32_t modTime, StringRef archiveName,
+                  uint64_t offsetInArchive, bool forceHidden, bool compatArch,
+                  bool lazy);
+
+void ArchiveFile::addLazyMembers(ArrayRef<PreparsedArchiveMember> preparsed) {
   // Avoid calling getMemoryBufferRef() on zero-symbol archive
   // since that crashes.
   if (file->isEmpty())
@@ -2780,50 +2785,77 @@ void ArchiveFile::addLazyMembers() {
   // Check the target architecture once, against the first member, so that a
   // wholly incompatible archive is reported against the archive rather than
   // against each of its members.
-  {
+  auto checkFirstMemberArch = [&](MemoryBufferRef mb) -> bool {
+    if (identify_magic(mb.getBuffer()) != file_magic::macho_object)
+      return true;
+    if (target->wordSize == 8)
+      compatArch = compatWithTargetArch(
+          this, reinterpret_cast<const LP64::mach_header *>(mb.getBufferStart()));
+    else
+      compatArch = compatWithTargetArch(
+          this, reinterpret_cast<const ILP32::mach_header *>(mb.getBufferStart()));
+    return compatArch;
+  };
+
+  if (!preparsed.empty()) {
+    if (preparsed[0].valid && !checkFirstMemberArch(preparsed[0].mb))
+      return;
+  } else {
     Error err = Error::success();
     auto child = file->child_begin(err);
     // Ignore the I/O error here - will be reported later. An archive with no
     // members at all has nothing to check against.
     if (!err && child != file->child_end()) {
       Expected<MemoryBufferRef> mbOrErr = child->getMemoryBufferRef();
-      if (!mbOrErr) {
+      if (!mbOrErr)
         llvm::consumeError(mbOrErr.takeError());
-      } else if (identify_magic(mbOrErr->getBuffer()) ==
-                 file_magic::macho_object) {
-        if (target->wordSize == 8)
-          compatArch = compatWithTargetArch(
-              this, reinterpret_cast<const LP64::mach_header *>(
-                        mbOrErr->getBufferStart()));
-        else
-          compatArch = compatWithTargetArch(
-              this, reinterpret_cast<const ILP32::mach_header *>(
-                        mbOrErr->getBufferStart()));
-        if (!compatArch)
-          return;
-      }
+      else if (!checkFirstMemberArch(*mbOrErr))
+        return;
     }
   }
 
   llvm::DenseSet<uint64_t> unopenable;
-  Error e = Error::success();
-  for (const object::Archive::Child &c : file->children(e)) {
-    // Check `seen` but don't insert so a future eager load can still happen.
-    if (seen.contains(c.getChildOffset()))
-      continue;
-    if (!seenLazy.insert(c.getChildOffset()).second)
-      continue;
-    auto childFile = childToObjectFile(c, /*lazy=*/true);
-    if (!childFile) {
-      llvm::consumeError(childFile.takeError());
-      unopenable.insert(c.getChildOffset());
-      continue;
+  if (!preparsed.empty()) {
+    for (const PreparsedArchiveMember &m : preparsed) {
+      // Check `seen` but don't insert so a future eager load can still happen.
+      if (seen.contains(m.offset))
+        continue;
+      if (!seenLazy.insert(m.offset).second)
+        continue;
+      if (!m.valid) {
+        unopenable.insert(m.offset);
+        continue;
+      }
+      auto childFile =
+          loadArchiveMember(m.mb, m.modTime, getName(), m.offset, forceHidden,
+                            compatArch, /*lazy=*/true);
+      if (!childFile) {
+        llvm::consumeError(childFile.takeError());
+        unopenable.insert(m.offset);
+        continue;
+      }
+      inputFiles.insert(*childFile);
     }
-    inputFiles.insert(*childFile);
+  } else {
+    Error e = Error::success();
+    for (const object::Archive::Child &c : file->children(e)) {
+      // Check `seen` but don't insert so a future eager load can still happen.
+      if (seen.contains(c.getChildOffset()))
+        continue;
+      if (!seenLazy.insert(c.getChildOffset()).second)
+        continue;
+      auto childFile = childToObjectFile(c, /*lazy=*/true);
+      if (!childFile) {
+        llvm::consumeError(childFile.takeError());
+        unopenable.insert(c.getChildOffset());
+        continue;
+      }
+      inputFiles.insert(*childFile);
+    }
+    if (e)
+      error(toString(this) +
+            ": Archive::children failed: " + toString(std::move(e)));
   }
-  if (e)
-    error(toString(this) +
-          ": Archive::children failed: " + toString(std::move(e)));
 
   if (unopenable.empty())
     return;
@@ -2885,6 +2917,20 @@ loadArchiveMember(MemoryBufferRef mb, uint32_t modTime, StringRef archiveName,
                              mb.getBufferIdentifier() +
                                  " has unhandled file type");
   }
+}
+
+Error ArchiveFile::fetch(uint64_t offset, MemoryBufferRef mb, uint32_t modTime,
+                         StringRef reason) {
+  if (!seen.insert(offset).second)
+    return Error::success();
+  auto file = loadArchiveMember(mb, modTime, getName(), offset, forceHidden,
+                                compatArch, /*lazy=*/false);
+  if (!file)
+    return file.takeError();
+
+  inputFiles.insert(*file);
+  printArchiveMemberLoad(reason, *file);
+  return Error::success();
 }
 
 Error ArchiveFile::fetch(const object::Archive::Child &c, StringRef reason) {

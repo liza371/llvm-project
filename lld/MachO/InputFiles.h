@@ -343,17 +343,28 @@ private:
   llvm::DenseSet<llvm::CachedHashStringRef> hiddenSymbols;
 };
 
+struct PreparsedArchiveMember {
+  uint64_t offset = 0;
+  MemoryBufferRef mb;
+  uint32_t modTime = 0;
+  bool valid = false;
+  bool hasObjC = false;
+  std::string errMsg;
+};
+
 // .a file
 class ArchiveFile final : public InputFile {
 public:
   explicit ArchiveFile(std::unique_ptr<llvm::object::Archive> &&file,
                        bool forceHidden);
   // Queues every member that has not been fetched yet as a lazy input.
-  void addLazyMembers();
+  void addLazyMembers(ArrayRef<PreparsedArchiveMember> preparsed = {});
   void fetch(const llvm::object::Archive::Symbol &);
   // LLD normally doesn't use Error for error-handling, but the underlying
   // Archive library does, so this is the cleanest way to wrap it.
   Error fetch(const llvm::object::Archive::Child &, StringRef reason);
+  Error fetch(uint64_t offset, MemoryBufferRef mb, uint32_t modTime,
+              StringRef reason);
   const llvm::object::Archive &getArchive() const { return *file; };
   static bool classof(const InputFile *f) { return f->kind() == ArchiveKind; }
 
