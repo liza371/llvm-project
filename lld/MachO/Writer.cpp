@@ -1246,13 +1246,110 @@ template <class LP> void Writer::createOutputSections() {
   }
 
   // Then add input sections to output sections.
-  for (ConcatInputSection *isec : inputSections) {
-    if (isec->shouldOmitFromOutput())
-      continue;
-    ConcatOutputSection *osec = cast<ConcatOutputSection>(isec->parent);
-    osec->addInput(isec);
-    osec->inputOrder =
-        std::min(osec->inputOrder, static_cast<int>(isec->outSecOff));
+  if (inputSections.size() < 4096 || concatOutputSections.empty()) {
+    for (ConcatInputSection *isec : inputSections) {
+      if (isec->shouldOmitFromOutput())
+        continue;
+      ConcatOutputSection *osec = cast<ConcatOutputSection>(isec->parent);
+      osec->addInput(isec);
+      osec->inputOrder =
+          std::min(osec->inputOrder, static_cast<int>(isec->outSecOff));
+    }
+  } else {
+    size_t numOsecs = concatOutputSections.size();
+    std::vector<ConcatOutputSection *> osecs;
+    osecs.reserve(numOsecs);
+    DenseMap<ConcatOutputSection *, uint32_t> osecToIdx;
+    osecToIdx.reserve(numOsecs);
+    for (const auto &it : concatOutputSections) {
+      osecToIdx[it.second] = osecs.size();
+      osecs.push_back(it.second);
+    }
+
+    size_t numChunks = std::min<size_t>(
+        inputSections.size() / 1024,
+        std::max<size_t>(1, parallel::strategy.compute_thread_count() * 2));
+    struct Chunk {
+      std::vector<std::vector<ConcatInputSection *>> buckets;
+      std::vector<int> minOrder;
+      std::vector<uint32_t> maxAlign;
+      std::vector<uint32_t> extraFlags;
+    };
+    std::vector<Chunk> chunks(numChunks);
+    auto mergeSpecialFlags = [](uint32_t &dst, uint32_t f) {
+      switch (sectionType(f)) {
+      default:
+        break;
+      case S_4BYTE_LITERALS:
+      case S_8BYTE_LITERALS:
+      case S_16BYTE_LITERALS:
+      case S_CSTRING_LITERALS:
+      case S_ZEROFILL:
+      case S_LAZY_SYMBOL_POINTERS:
+      case S_MOD_TERM_FUNC_POINTERS:
+      case S_THREAD_LOCAL_REGULAR:
+      case S_THREAD_LOCAL_ZEROFILL:
+      case S_THREAD_LOCAL_VARIABLES:
+      case S_THREAD_LOCAL_INIT_FUNCTION_POINTERS:
+      case S_THREAD_LOCAL_VARIABLE_POINTERS:
+      case S_NON_LAZY_SYMBOL_POINTERS:
+      case S_SYMBOL_STUBS:
+        dst |= f;
+        break;
+      }
+    };
+    parallelFor(0, numChunks, [&](size_t c) {
+      Chunk &chunk = chunks[c];
+      chunk.buckets.resize(numOsecs);
+      chunk.minOrder.assign(numOsecs, UnspecifiedInputOrder);
+      chunk.maxAlign.assign(numOsecs, 0);
+      chunk.extraFlags.assign(numOsecs, 0);
+      size_t begin = inputSections.size() * c / numChunks;
+      size_t end = inputSections.size() * (c + 1) / numChunks;
+      for (size_t i = begin; i < end; ++i) {
+        ConcatInputSection *isec = inputSections[i];
+        if (isec->shouldOmitFromOutput())
+          continue;
+        uint32_t idx = osecToIdx.lookup(cast<ConcatOutputSection>(isec->parent));
+        chunk.buckets[idx].push_back(isec);
+        chunk.minOrder[idx] =
+            std::min(chunk.minOrder[idx], static_cast<int>(isec->outSecOff));
+        chunk.maxAlign[idx] = std::max(chunk.maxAlign[idx], isec->align);
+        mergeSpecialFlags(chunk.extraFlags[idx], isec->getFlags());
+      }
+    });
+
+    std::vector<std::vector<size_t>> dstOffsets(numChunks,
+                                                std::vector<size_t>(numOsecs));
+    for (size_t o = 0; o < numOsecs; ++o) {
+      ConcatOutputSection *osec = osecs[o];
+      size_t off = osec->inputs.size();
+      bool hadInputs = !osec->inputs.empty();
+      for (size_t c = 0; c < numChunks; ++c) {
+        dstOffsets[c][o] = off;
+        const auto &b = chunks[c].buckets[o];
+        if (b.empty())
+          continue;
+        if (!hadInputs) {
+          osec->align = b[0]->align;
+          osec->flags = b[0]->getFlags();
+          hadInputs = true;
+        }
+        osec->align = std::max(osec->align, chunks[c].maxAlign[o]);
+        osec->flags |= chunks[c].extraFlags[o];
+        osec->inputOrder = std::min(osec->inputOrder, chunks[c].minOrder[o]);
+        off += b.size();
+      }
+      osec->inputs.resize(off);
+    }
+    parallelFor(0, numChunks, [&](size_t c) {
+      for (size_t o = 0; o < numOsecs; ++o) {
+        const auto &b = chunks[c].buckets[o];
+        if (!b.empty())
+          std::copy(b.begin(), b.end(),
+                    osecs[o]->inputs.begin() + dstOffsets[c][o]);
+      }
+    });
   }
 
   // Once all the inputs are added, we can finalize the output section
