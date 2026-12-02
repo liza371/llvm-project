@@ -1206,15 +1206,70 @@ static void sortSegmentsAndSections() {
       }
 
       if (auto *merged = dyn_cast<ConcatOutputSection>(osec)) {
-        auto coldIt = std::stable_partition(
-            merged->inputs.begin(), merged->inputs.end(),
-            [](InputSection *isec) { return !isec->isCold; });
-        if (!isecPriorities.empty()) {
-          std::stable_sort(merged->inputs.begin(), coldIt,
-                           [&](InputSection *a, InputSection *b) {
-                             return isecPriorities.lookup(a) <
-                                    isecPriorities.lookup(b);
-                           });
+        size_t n = merged->inputs.size();
+        size_t hotCount = n;
+        if (n >= 4096) {
+          size_t numChunks = std::min<size_t>(
+              n / 1024,
+              std::max<size_t>(1, parallel::strategy.compute_thread_count() * 2));
+          std::vector<size_t> hotCounts(numChunks);
+          parallelFor(0, numChunks, [&](size_t c) {
+            size_t begin = n * c / numChunks;
+            size_t end = n * (c + 1) / numChunks;
+            size_t cnt = 0;
+            for (size_t i = begin; i < end; ++i)
+              cnt += !merged->inputs[i]->isCold;
+            hotCounts[c] = cnt;
+          });
+          size_t totalHot = 0;
+          for (size_t cnt : hotCounts)
+            totalHot += cnt;
+          hotCount = totalHot;
+          if (totalHot < n) {
+            std::vector<size_t> hotOff(numChunks), coldOff(numChunks);
+            size_t h = 0, cl = totalHot;
+            for (size_t c = 0; c < numChunks; ++c) {
+              hotOff[c] = h;
+              coldOff[c] = cl;
+              size_t chunkLen = n * (c + 1) / numChunks - n * c / numChunks;
+              h += hotCounts[c];
+              cl += chunkLen - hotCounts[c];
+            }
+            std::vector<ConcatInputSection *> partitioned(n);
+            parallelFor(0, numChunks, [&](size_t c) {
+              size_t begin = n * c / numChunks;
+              size_t end = n * (c + 1) / numChunks;
+              size_t ho = hotOff[c], co = coldOff[c];
+              for (size_t i = begin; i < end; ++i) {
+                ConcatInputSection *isec = merged->inputs[i];
+                if (!isec->isCold)
+                  partitioned[ho++] = isec;
+                else
+                  partitioned[co++] = isec;
+              }
+            });
+            merged->inputs.swap(partitioned);
+          }
+        } else {
+          auto coldIt = std::stable_partition(
+              merged->inputs.begin(), merged->inputs.end(),
+              [](InputSection *isec) { return !isec->isCold; });
+          hotCount = static_cast<size_t>(coldIt - merged->inputs.begin());
+        }
+        if (!isecPriorities.empty() && hotCount > 1) {
+          // Look up each section's priority once (in parallel) instead of
+          // probing DenseMap on every comparison, and sort in parallel using
+          // original index as tie-breaker to preserve stability.
+          std::vector<std::pair<int, uint32_t>> keys(hotCount);
+          parallelFor(0, hotCount, [&](size_t i) {
+            keys[i] = {isecPriorities.lookup(merged->inputs[i]),
+                       static_cast<uint32_t>(i)};
+          });
+          parallelSort(keys.begin(), keys.end());
+          std::vector<ConcatInputSection *> sorted(hotCount);
+          parallelFor(0, hotCount,
+                      [&](size_t i) { sorted[i] = merged->inputs[keys[i].second]; });
+          std::copy(sorted.begin(), sorted.end(), merged->inputs.begin());
         }
       }
     }
