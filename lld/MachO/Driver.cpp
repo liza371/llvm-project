@@ -598,22 +598,26 @@ static void deferFile(StringRef path, bool isLazy, DeferredFiles &deferred,
                       bool isNeeded = false, bool isWeak = false,
                       bool isReexport = false, bool isHidden = false,
                       bool isExplicit = true) {
-  std::optional<MemoryBufferRef> buffer = readFile(path);
-  if (!buffer)
-    return;
-  if (config->readWorkers)
-    deferred.push_back({path, isLazy, *buffer, loadType, isNeeded, isWeak,
-                        isReexport, isHidden, isExplicit});
-  else {
-    if (loadedObjectFrameworks.contains(path))
-      return;
+  deferred.push_back({path, isLazy, MemoryBufferRef(), loadType, isNeeded,
+                      isWeak, isReexport, isHidden, isExplicit});
+}
 
-    InputFile *file =
-        processFile(buffer, nullptr, path, loadType, isLazy, isExplicit,
-                    /*isBundleLoader=*/false, isHidden);
-    applyDylibMetadata(file, isNeeded, isWeak, isReexport);
-    checkAndCacheFramework(file, path);
+static void readDeferredFiles(DeferredFiles &deferred) {
+  std::vector<StringRef> paths;
+  paths.reserve(deferred.size());
+  for (const DeferredFile &file : deferred)
+    paths.push_back(file.path);
+  prefetchFiles(paths);
+
+  DeferredFiles valid;
+  valid.reserve(deferred.size());
+  for (DeferredFile &file : deferred) {
+    if (std::optional<MemoryBufferRef> buffer = readFile(file.path)) {
+      file.buffer = *buffer;
+      valid.push_back(file);
+    }
   }
+  deferred = std::move(valid);
 }
 
 static std::vector<StringRef> missingAutolinkWarnings;
@@ -729,6 +733,7 @@ void macho::resolveLCLinkerOptions() {
                  /*isExplicit=*/false, LoadType::LCLinkerOption, deferred);
     }
 
+    readDeferredFiles(deferred);
     for (auto &file : deferred) {
       if (loadedObjectFrameworks.contains(file.path))
         continue;
@@ -1522,29 +1527,33 @@ static void createFiles(const InputArgList &args) {
     }
   }
 
+  readDeferredFiles(deferredFiles);
+
+#if LLVM_ENABLE_THREADS
+  if (config->readWorkers)
+    multiThreadedPageIn(deferredFiles);
+#endif
+
+  DeferredFiles archiveContents;
+  for (auto &file : deferredFiles) {
+    if (loadedObjectFrameworks.contains(file.path))
+      continue;
+
+    auto inputFile = processFile(
+        file.buffer, config->readWorkers ? &archiveContents : nullptr,
+        file.path, file.loadType, file.isLazy, file.isExplicit,
+        /*isBundleLoader=*/false, file.isHidden);
+    applyDylibMetadata(inputFile, file.isNeeded, file.isWeak, file.isReexport);
+    checkAndCacheFramework(inputFile, file.path);
+
+    if (ArchiveFile *archive = dyn_cast<ArchiveFile>(inputFile))
+      archive->addLazyMembers();
+  }
+
 #if LLVM_ENABLE_THREADS
   if (config->readWorkers) {
-    multiThreadedPageIn(deferredFiles);
-
-    DeferredFiles archiveContents;
-    for (auto &file : deferredFiles) {
-      if (loadedObjectFrameworks.contains(file.path))
-        continue;
-
-      auto inputFile = processFile(file.buffer, &archiveContents, file.path,
-                                   file.loadType, file.isLazy, file.isExplicit,
-                                   /*isBundleLoader=*/false, file.isHidden);
-      applyDylibMetadata(inputFile, file.isNeeded, file.isWeak,
-                         file.isReexport);
-      checkAndCacheFramework(inputFile, file.path);
-
-      if (ArchiveFile *archive = dyn_cast<ArchiveFile>(inputFile))
-        archive->addLazyMembers();
-    }
-
     if (!archiveContents.empty())
       multiThreadedPageIn(archiveContents);
-
     pageInQueue.stopAllWork = true;
   }
 #endif
@@ -1838,6 +1847,7 @@ bool link(ArrayRef<const char *> argsArr, llvm::raw_ostream &stdoutOS,
     resolvedFrameworks.clear();
     resolvedLibraries.clear();
     cachedReads.clear();
+    cachedModTimes.clear();
     concatOutputSections.clear();
     inputFiles.clear();
     inputSections.clear();

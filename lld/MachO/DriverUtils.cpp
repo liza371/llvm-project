@@ -363,6 +363,10 @@ uint32_t macho::getModTime(StringRef path) {
   if (config->zeroModTime)
     return 0;
 
+  if (auto it = cachedModTimes.find(CachedHashStringRef(path));
+      it != cachedModTimes.end())
+    return it->second;
+
   fs::file_status stat;
   if (!fs::status(path, stat))
     if (fs::exists(stat))

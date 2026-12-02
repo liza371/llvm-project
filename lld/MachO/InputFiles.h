@@ -390,9 +390,11 @@ public:
 
 extern llvm::SetVector<InputFile *> inputFiles;
 extern llvm::DenseMap<llvm::CachedHashStringRef, MemoryBufferRef> cachedReads;
+extern llvm::DenseMap<llvm::CachedHashStringRef, uint32_t> cachedModTimes;
 extern llvm::SmallVector<StringRef> unprocessedLCLinkerOptions;
 
 std::optional<MemoryBufferRef> readFile(StringRef path);
+void prefetchFiles(ArrayRef<StringRef> paths);
 
 void parseDeferredRelocations();
 

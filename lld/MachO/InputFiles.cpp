@@ -352,6 +352,69 @@ static bool compatWithTargetArch(const InputFile *file, const Header *hdr) {
 // Theoretically this caching could be more efficient by hoisting it, but that
 // would require altering many callers to track the state.
 DenseMap<CachedHashStringRef, MemoryBufferRef> macho::cachedReads;
+DenseMap<CachedHashStringRef, uint32_t> macho::cachedModTimes;
+// Open and memory-map unique uncached paths in parallel so subsequent
+// readFile() calls hit cachedReads without serial open/fstat/mmap overhead.
+void macho::prefetchFiles(ArrayRef<StringRef> paths) {
+  std::vector<CachedHashStringRef> uniquePaths;
+  uniquePaths.reserve(paths.size());
+  DenseSet<CachedHashStringRef> seen;
+  seen.reserve(paths.size());
+  for (StringRef path : paths) {
+    CachedHashStringRef key(path);
+    if (!cachedReads.contains(key) && seen.insert(key).second)
+      uniquePaths.push_back(key);
+  }
+  if (uniquePaths.size() < 2)
+    return;
+
+  // Read files up to 256 KiB via read(2) rather than mmap(2) to avoid
+  // per-file mmap_lock contention and VMA teardown overhead across tens of
+  // thousands of small object files.
+  constexpr uint64_t kReadThreshold = 256 * 1024;
+  std::vector<std::unique_ptr<MemoryBuffer>> buffers(uniquePaths.size());
+  std::vector<std::optional<uint32_t>> modTimes(uniquePaths.size());
+  parallelFor(0, uniquePaths.size(), [&](size_t i) {
+    StringRef path = uniquePaths[i].val();
+    Expected<sys::fs::file_t> fdOrErr = sys::fs::openNativeFileForRead(path);
+    if (!fdOrErr) {
+      consumeError(fdOrErr.takeError());
+      return;
+    }
+    sys::fs::file_t fd = *fdOrErr;
+    sys::fs::file_status st;
+    if (!sys::fs::status(fd, st) && st.type() == sys::fs::file_type::regular_file) {
+      modTimes[i] = getModTime(st);
+      uint64_t fileSize = st.getSize();
+      bool useRead = fileSize <= kReadThreshold;
+      if (ErrorOr<std::unique_ptr<MemoryBuffer>> mbOrErr =
+              MemoryBuffer::getOpenFile(fd, path, fileSize,
+                                        /*RequiresNullTerminator=*/useRead,
+                                        /*IsVolatile=*/useRead))
+        buffers[i] = std::move(*mbOrErr);
+    }
+    sys::fs::closeFile(fd);
+  });
+
+  for (size_t i = 0, e = uniquePaths.size(); i < e; ++i) {
+    if (modTimes[i])
+      cachedModTimes[uniquePaths[i]] = *modTimes[i];
+    if (!buffers[i])
+      continue;
+    std::unique_ptr<MemoryBuffer> &mb = buffers[i];
+    MemoryBufferRef mbref = mb->getMemBufferRef();
+    const char *buf = mbref.getBufferStart();
+    const auto *hdr = reinterpret_cast<const fat_header *>(buf);
+    if (mbref.getBufferSize() >= sizeof(uint32_t) &&
+        read32be(&hdr->magic) == FAT_MAGIC)
+      continue; // Let readFile() handle fat archives/objects on demand.
+    make<std::unique_ptr<MemoryBuffer>>(std::move(mb));
+    if (tar)
+      tar->append(relativeToRoot(uniquePaths[i].val()), mbref.getBuffer());
+    cachedReads[uniquePaths[i]] = mbref;
+  }
+}
+
 // Open a given file path and return it as a memory-mapped file.
 std::optional<MemoryBufferRef> macho::readFile(StringRef path) {
   CachedHashStringRef key(path);
